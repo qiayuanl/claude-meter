@@ -35,6 +35,10 @@ struct PopoverView: View {
                     if index > 0 { Divider() }
                     AccountSection(model: model, account: account).padding(.vertical, 10)
                 }
+                if !model.otherSessions.isEmpty {
+                    Divider()
+                    OtherSessions(model: model, sessions: model.otherSessions).padding(.vertical, 10)
+                }
             }
             .padding(.horizontal, 14)
             if forImage {
@@ -65,6 +69,13 @@ struct PopoverView: View {
     }
 }
 
+/// The name `cl` takes for a folder in ~/.claude-accounts. Nil for another folder.
+func clName(_ configDir: String) -> String? {
+    let root = Paths.accountsRoot + "/"
+    let name = String(configDir.dropFirst(root.count))
+    return configDir.hasPrefix(root) && !name.isEmpty && !name.contains("/") ? name : nil
+}
+
 struct AccountSection: View {
     let model: AppModel
     let account: Account
@@ -73,24 +84,8 @@ struct AccountSection: View {
         let result = model.results[account.id] ?? ProbeResult()
         let now = model.now
         VStack(alignment: .leading, spacing: 6) {
-            VStack(alignment: .leading, spacing: 1) {
-                HStack(alignment: .firstTextBaseline, spacing: 6) {
-                    Text(account.name).font(.headline).lineLimit(1)
-                    if account.id == model.currentID {
-                        tag("In use")
-                    } else if account.id == model.forecast.next {
-                        tag("Next").help("Switch to this account next: it has the most room per hour left before its weekly reset.")
-                    }
-                    Spacer()
-                    Text(account.identity?.plan ?? "").foregroundStyle(.secondary)
-                }
-                let subtitle = joined([account.identity?.orgName, account.identity?.email])
-                if !subtitle.isEmpty {
-                    Text(subtitle).font(.caption).foregroundStyle(.secondary)
-                        .lineLimit(1).truncationMode(.middle)
-                }
-            }
-            .help(result.snapshot.map { "Updated " + $0.asOf.formatted(date: .abbreviated, time: .shortened) } ?? "")
+            header(result)
+            SessionLines(items: (model.inUse[account.id] ?? []).map { model.sessionItem($0, owner: nil) })
             if !result.signedOut, let snapshot = result.snapshot {
                 VStack(spacing: 3) {
                     let limits = [snapshot.session, snapshot.weekly].compactMap { $0 } + snapshot.scoped
@@ -102,6 +97,37 @@ struct AccountSection: View {
             }
             problem(result, now: now).font(.caption).foregroundStyle(.secondary)
         }
+    }
+
+    private func header(_ result: ProbeResult) -> some View {
+        let count = model.inUse[account.id]?.count ?? 0
+        let next = ModelFamily.allCases.filter { model.advice.next[$0] == account.id }
+        return VStack(alignment: .leading, spacing: 1) {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text(account.name).font(.headline).lineLimit(1)
+                if count > 0 { tag(count == 1 ? "In use" : "In use · \(count)") }
+                if !next.isEmpty {
+                    tag(next.count == ModelFamily.allCases.count ? "Next" : "Next \(next[0].title)")
+                        .help("Start the next \(next.map(\.title).joined(separator: " or ")) session here: its room lasts "
+                              + "best until its weekly reset. `cl` without an account name opens it.")
+                }
+                Spacer()
+                Text(account.identity?.plan ?? "").foregroundStyle(.secondary)
+            }
+            let subtitle = joined([account.identity?.orgName, account.identity?.email])
+            if !subtitle.isEmpty {
+                Text(subtitle).font(.caption).foregroundStyle(.secondary)
+                    .lineLimit(1).truncationMode(.middle)
+            }
+        }
+        .help([launch, result.snapshot.map { "Updated " + $0.asOf.formatted(date: .abbreviated, time: .shortened) }]
+            .compactMap { $0 }.joined(separator: "\n"))
+    }
+
+    /// "Start a session: cl <folder>" for a folder in ~/.claude-accounts, else the folder path.
+    private var launch: String {
+        clName(account.configDir).map { "Start a session: cl \($0)" }
+            ?? "Folder: " + (account.configDir as NSString).abbreviatingWithTildeInPath
     }
 
     private func tag(_ text: String) -> some View {
@@ -123,7 +149,119 @@ struct AccountSection: View {
             Text(error).lineLimit(2)
         } else if result.snapshot == nil, model.isBusy(account.id) {
             Text("Checking…")
+        } else if let snapshot = result.snapshot, result.fresh(at: now) == nil {
+            Text("Numbers from " + snapshot.asOf.formatted(date: .omitted, time: .shortened)
+                 + (Calendar.current.isDate(snapshot.asOf, inSameDayAs: now) ? "" : ", " + snapshot.asOf.formatted(.dateTime.month().day())))
+                .help("Claude Code returned no newer numbers for this account. Numbers older than 30 minutes do not "
+                      + "count toward the menu bar or the advice.")
         }
+    }
+}
+
+/// A live session with what the popover shows about it.
+struct SessionItem {
+    var session: LiveSession
+    /// Shown before the name in Other sessions.
+    var owner: String?
+    var burn: Burn?
+    var advice: SessionAdvice?
+    /// The account the advice moves it to.
+    var target: Account?
+}
+
+extension AppModel {
+    func sessionItem(_ session: LiveSession, owner: String?) -> SessionItem {
+        let advice = session.sessionId.flatMap { self.advice.sessions[$0] }
+        return SessionItem(session: session, owner: owner, burn: session.sessionId.flatMap { burns[$0] },
+                           advice: advice, target: account(advice?.move?.target))
+    }
+}
+
+/// One caption line per live session, at most 3: a dot (filled while busy), its name or folder, its
+/// burn and the time until its account caps; then a line with a move hint when there is one.
+struct SessionLines: View {
+    let items: [SessionItem]
+    private let limit = 3
+
+    var body: some View {
+        if !items.isEmpty {
+            VStack(alignment: .leading, spacing: 1) {
+                ForEach(Array(items.prefix(limit).enumerated()), id: \.offset) { _, item in
+                    line(item)
+                    if let move = item.advice?.move, let target = item.target { hint(item, target, move.when) }
+                }
+                if items.count > limit { Text("and \(items.count - limit) more") }
+            }
+            .font(.caption).foregroundStyle(.secondary)
+        }
+    }
+
+    private func line(_ item: SessionItem) -> some View {
+        let s = item.session
+        let folder = s.cwd.map { ($0 as NSString).lastPathComponent }
+        var parts = [item.owner, s.name ?? folder]
+        if let burn = item.burn, burn.total >= 0.05 {
+            parts.append("\((burn.family ?? .opus).title) " + String(format: "%.1f%%/h", burn.total))
+        }
+        if let cap = item.advice?.cap, cap.seconds < 2 * 3600 { parts.append("\(cap.limit) cap in \(duration(cap.seconds))") }
+        return HStack(spacing: 5) {
+            Image(systemName: s.status == "busy" ? "circle.fill" : "circle").font(.system(size: 6))
+            Text(joined(parts)).lineLimit(1).truncationMode(.middle)
+        }
+        .help(joined([s.cwd, s.status]) + "\nBurn: percent of one account's week per hour, over the last 30 min "
+              + "or 5 h, whichever is higher. Cap: when its account runs out of that limit at the current burn.")
+    }
+
+    private func hint(_ item: SessionItem, _ target: Account, _ when: SessionAdvice.When) -> some View {
+        let command = clName(target.configDir).flatMap { name in
+            item.session.sessionId.flatMap { sid in
+                item.session.cwd.map { "cd " + AccountSetup.quote($0) + " && cl \(name) --resume \(sid)" }
+            }
+        }
+        return HStack(spacing: 4) {
+            Image(systemName: "arrow.turn.down.right").font(.system(size: 8))
+            Text((when == .soon ? "Move at its next pause to " : "On resume, use ") + target.name).lineLimit(1)
+            if let command {
+                Button {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(command, forType: .string)
+                } label: { Image(systemName: "doc.on.doc").font(.system(size: 9)) }
+                    .buttonStyle(.borderless).help("Copy: " + command + "\nQuit the session first.")
+            }
+        }
+        .padding(.leading, 11)
+        .foregroundStyle(when == .soon ? Color.orange : Color.secondary)
+    }
+
+    /// "25 min" or "1 h 10 min".
+    private func duration(_ seconds: TimeInterval) -> String {
+        let minutes = max(1, Int((seconds / 60).rounded()))
+        return minutes < 60 ? "\(minutes) min" : "\(minutes / 60) h" + (minutes % 60 > 0 ? " \(minutes % 60) min" : "")
+    }
+}
+
+/// Live sessions of no tracked account.
+struct OtherSessions: View {
+    let model: AppModel
+    let sessions: [AttributedSession]
+
+    private func owner(_ owner: SessionOwner) -> String {
+        switch owner {
+        case .account: ""
+        case .home: "~/.claude"
+        case .folder(let path): (path as NSString).abbreviatingWithTildeInPath
+        case .unknown: "Unknown account"
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text("Other sessions").font(.headline)
+            SessionLines(items: sessions.map { model.sessionItem($0.session, owner: owner($0.owner)) })
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .help("Sessions whose config folder is no tracked account. A CLAUDE_CONFIG_DIR spelled differently "
+              + "from an account's folder is a separate login.")
     }
 }
 

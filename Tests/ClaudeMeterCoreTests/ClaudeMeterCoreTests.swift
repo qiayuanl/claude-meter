@@ -21,6 +21,12 @@ private func snapshot(session: Double, sessionReset: Date? = nil, weekly: Double
                   extraUsage: nil, asOf: reset)
 }
 
+private func tempDir() throws -> URL {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    return dir.resolvingSymlinksInPath()
+}
+
 @Suite struct ParserTests {
     @Test func parsesRealSample() throws {
         let now = Date(timeIntervalSince1970: 1_790_000_000)
@@ -69,10 +75,10 @@ private func snapshot(session: Double, sessionReset: Date? = nil, weekly: Double
         let base = ["PATH": "/somewhere", "HOME": "/Users/u", "LANG": "en_US.UTF-8", "CLAUDECODE": "1",
                     "CLAUDE_CONFIG_DIR": "/Users/u/.claude", "CLAUDE_CODE_OAUTH_TOKEN": "o",
                     "ANTHROPIC_API_KEY": "k", "ANTHROPIC_AUTH_TOKEN": "t"]
-        let env = Claude.environment(base: base, configDir: "/Users/u/.claude-accounts/arc",
+        let env = Claude.environment(base: base, configDir: "/Users/u/.claude-accounts/work",
                                      claude: "/Users/u/.nvm/bin/claude", home: "/Users/u")
         #expect(env == ["HOME": "/Users/u", "LANG": "en_US.UTF-8",
-                        "CLAUDE_CONFIG_DIR": "/Users/u/.claude-accounts/arc",
+                        "CLAUDE_CONFIG_DIR": "/Users/u/.claude-accounts/work",
                         "PATH": "/Users/u/.nvm/bin:/Users/u/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"])
     }
 
@@ -94,7 +100,41 @@ private func snapshot(session: Double, sessionReset: Date? = nil, weekly: Double
         #expect(script.contains("unset -m 'CLAUDE*'\nunset ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN\n"))
         #expect(script.contains(#"export CLAUDE_CONFIG_DIR='/Users/u/.claude-accounts/o'\''neil'"#))
         #expect(script.contains("exec '/c/claude' auth login --claudeai"))
-        #expect(AccountSetup.slug("My ARC Team!") == "my-arc-team" && AccountSetup.slug(" ") == "account")
+        #expect(AccountSetup.slug("My Work Team!") == "my-work-team" && AccountSetup.slug(" ") == "account")
+    }
+
+    @Test func runsOnlyWhereSharedConversationsAreKept() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).path
+        let fm = FileManager.default
+        try fm.createDirectory(atPath: dir + "/shared", withIntermediateDirectories: true)
+        try fm.createDirectory(atPath: dir + "/acct", withIntermediateDirectories: true)
+        defer { try? fm.removeItem(atPath: dir) }
+        #expect(AccountSetup.safeToRun(configDir: dir + "/acct"))
+        try fm.createSymbolicLink(atPath: dir + "/acct/projects", withDestinationPath: dir + "/shared")
+        #expect(!AccountSetup.safeToRun(configDir: dir + "/acct"))
+        try #"{"cleanupPeriodDays":30}"#.write(toFile: dir + "/acct/settings.json", atomically: true, encoding: .utf8)
+        #expect(!AccountSetup.safeToRun(configDir: dir + "/acct"))
+        try #"{"cleanupPeriodDays":100000000}"#.write(toFile: dir + "/acct/settings.json", atomically: true, encoding: .utf8)
+        #expect(AccountSetup.safeToRun(configDir: dir + "/acct"))
+    }
+
+    @Test func newFolderLinksTheSharedEntries() throws {
+        let tmp = try tempDir()
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let shared = tmp.appendingPathComponent("shared").path
+        let fm = FileManager.default
+        for dir in ["skills", "projects"] { try fm.createDirectory(atPath: shared + "/" + dir, withIntermediateDirectories: true) }
+        let accounts = tmp.appendingPathComponent("accounts").path
+        // Without cleanupPeriodDays in the shared settings, projects stays unlinked.
+        try #"{"model":"x"}"#.write(toFile: shared + "/settings.json", atomically: true, encoding: .utf8)
+        let first = try AccountSetup.createFolder(name: "Lab", root: accounts, shared: shared)
+        #expect(try fm.destinationOfSymbolicLink(atPath: first + "/settings.json") == shared + "/settings.json")
+        #expect(try fm.destinationOfSymbolicLink(atPath: first + "/sessions") == shared + "/sessions")
+        #expect(try fm.destinationOfSymbolicLink(atPath: first + "/skills") == shared + "/skills")
+        #expect(!fm.fileExists(atPath: first + "/projects") && !fm.fileExists(atPath: first + "/CLAUDE.md"))
+        try #"{"cleanupPeriodDays":100000000}"#.write(toFile: shared + "/settings.json", atomically: true, encoding: .utf8)
+        let second = try AccountSetup.createFolder(name: "Lab", root: accounts, shared: shared)
+        #expect(try fm.destinationOfSymbolicLink(atPath: second + "/projects") == shared + "/projects")
     }
 }
 
@@ -106,11 +146,6 @@ private func snapshot(session: Double, sessionReset: Date? = nil, weekly: Double
     ]
     var ids: [UUID] { accounts.map(\.id) }
 
-    func current(_ sessions: [(id: UUID, session: LiveSession)], last: UUID? = nil,
-                 alive: Set<Int32> = [1, 2, 3, 4]) -> UUID? {
-        SessionDetector.current(sessions, accounts: accounts, last: last, probeDir: "/probe", isAlive: alive.contains)
-    }
-
     @Test func readsProfileKeyFromGlobalConfig() throws {
         let json = #"{"numStartups":3,"oauthAccount":{"emailAddress":"Me@X.edu","organizationUuid":"org-1"}}"#
         #expect(try JSONDecoder().decode(GlobalConfig.self, from: Data(json.utf8)).oauthAccount?.key == "me@x.edu|org-1")
@@ -118,8 +153,7 @@ private func snapshot(session: Double, sessionReset: Date? = nil, weekly: Double
     }
 
     @Test func readsOnlySessionFiles() throws {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let dir = try tempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
         for (name, text) in [("41277.json", #"{"pid":41277,"cwd":"/x","updatedAt":1792972814118}"#),
                              ("41277.abc.key", "secret"), ("notes.json", "{}")] {
@@ -138,18 +172,73 @@ private func snapshot(session: Double, sessionReset: Date? = nil, weekly: Double
         #expect(home(nil, "x@y.z|o") == nil && home(nil, nil) == nil)
     }
 
-    @Test func latestLiveSessionWinsOutsideProbeDir() {
-        let sessions = [
-            (ids[0], LiveSession(pid: 1, cwd: "/p", updatedAt: 100)),
-            (ids[1], LiveSession(pid: 2, cwd: "/p", updatedAt: 300)),
-            (ids[1], LiveSession(pid: 9, cwd: "/p", updatedAt: 900)),
-            (ids[2], LiveSession(pid: 3, cwd: "/probe/", updatedAt: 800)),
-        ]
-        #expect(current(sessions) == ids[1])
-        #expect(current(sessions, alive: [1]) == ids[0])
-        #expect(current(sessions, last: ids[2], alive: []) == ids[2])
-        #expect(current(sessions, last: UUID(), alive: []) == ids[0])
+    /// Writes `<dir>/sessions/<pid>.json` for each session, creating the folders.
+    func write(_ sessions: [(pid: Int32, updated: Double, cwd: String)], in dir: URL) throws {
+        let fm = FileManager.default
+        try fm.createDirectory(at: dir.appendingPathComponent("sessions"), withIntermediateDirectories: true)
+        for s in sessions {
+            let json = #"{"pid":\#(s.pid),"cwd":"\#(s.cwd)","updatedAt":\#(s.updated),"startedAt":1000,"status":"busy"}"#
+            try json.write(to: dir.appendingPathComponent("sessions/\(s.pid).json"), atomically: true, encoding: .utf8)
+        }
+    }
+
+    @Test func sessionsBelongToTheirConfigDir() throws {
+        let tmp = try tempDir()
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let home = tmp.appendingPathComponent("home"), root = tmp.appendingPathComponent("accounts")
+        let a = root.appendingPathComponent("a"), b = root.appendingPathComponent("b")
+        let extra = root.appendingPathComponent("extra")
+        let tracked = [Account(name: "A", configDir: a.path), Account(name: "B", configDir: b.path)]
+        // a and b share home's sessions folder; extra keeps its own.
+        try write([(1, 100, "/p"), (2, 300, "/p"), (3, 200, "/p"), (4, 900, "/probe/"), (5, 50, "/p"),
+                   (6, 60, "/p"), (8, 80, "/p")], in: home)
+        try write([(7, 70, "/p")], in: extra)
+        for dir in [a, b] {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            try FileManager.default.createSymbolicLink(at: dir.appendingPathComponent("sessions"),
+                                                       withDestinationURL: home.appendingPathComponent("sessions"))
+        }
+        let env: [Int32: ConfigDirLookup] = [1: .set(a.path), 2: .set(b.path), 3: .unset, 4: .set(a.path),
+                                             5: .set(b.path + "/"), 6: .unreadable, 7: .unreadable, 8: .set(a.path)]
+        let homeID = UUID()
+        func scan(homeAccount: UUID?) -> [AttributedSession] {
+            SessionDetector.scan(accounts: tracked, homeAccount: homeAccount, home: home.path, root: root.path,
+                                 probeDir: "/probe", configDir: { env[$0] ?? .unreadable },
+                                 startTime: { $0 == 8 ? Date(timeIntervalSince1970: 100) : Date(timeIntervalSince1970: 0) },
+                                 isAlive: { $0 != 0 })
+        }
+        let owners = Dictionary(uniqueKeysWithValues: scan(homeAccount: nil).map { ($0.session.pid, $0.owner) })
+        #expect(owners == [1: .account(tracked[0].id), 2: .account(tracked[1].id), 3: .home,
+                           5: .folder(b.path + "/"), 6: .unknown, 7: .folder(extra.path)])
+        let resolved = scan(homeAccount: homeID)
+        #expect(resolved.first { $0.session.pid == 3 }?.owner == .account(homeID))
+        #expect(resolved.first { $0.session.pid == 1 }?.session.status == "busy")
+
+        let byAccount = SessionDetector.byAccount(resolved)
+        #expect(byAccount[tracked[0].id]?.map(\.pid) == [1] && byAccount[homeID]?.map(\.pid) == [3])
+        #expect(SessionDetector.current(resolved, accounts: tracked, last: nil) == tracked[1].id)
+        #expect(SessionDetector.current([], accounts: tracked, last: tracked[1].id) == tracked[1].id)
+        #expect(SessionDetector.current([], accounts: tracked, last: UUID()) == tracked[0].id)
         #expect(SessionDetector.isAlive(getpid()) && !SessionDetector.isAlive(0))
+    }
+
+    @Test func readsOnlyConfigDirFromProcArgs() {
+        func procArgs(argc: Int32, _ strings: [String], padding: Int = 3) -> ArraySlice<UInt8> {
+            var bytes = withUnsafeBytes(of: argc.littleEndian) { Array($0) }
+            for (i, s) in strings.enumerated() {
+                bytes += Array(s.utf8) + [0]
+                if i == 0 { bytes += [UInt8](repeating: 0, count: padding) }
+            }
+            return bytes[...] + [0]
+        }
+        let path = "/bin/claude"
+        #expect(ProcessEnv.parseProcArgs(procArgs(argc: 2, [path, "claude", "-c", "HOME=/u", "CLAUDE_CONFIG_DIR=/u/.a/x y"]))
+                == .set("/u/.a/x y"))
+        #expect(ProcessEnv.parseProcArgs(procArgs(argc: 3, [path, "claude", "", "x", "HOME=/u"])) == .unset)
+        #expect(ProcessEnv.parseProcArgs(procArgs(argc: 1, [path, "CLAUDE_CONFIG_DIR=/argv"])) == .unreadable)
+        #expect(ProcessEnv.parseProcArgs([1, 0][...]) == .unreadable)
+        #expect(ProcessEnv.configDir(pid: getpid()) != .unreadable)
+        #expect(ProcessEnv.startTime(pid: getpid()).map { $0 < Date() } == true)
     }
 }
 
@@ -171,7 +260,7 @@ private func snapshot(session: Double, sessionReset: Date? = nil, weekly: Double
 }
 
 @Suite struct OrderTests {
-    @Test func currentFirstThenFreeUsageThenNoData() {
+    @Test func inUseFirstThenFreeUsageThenNoData() {
         let accounts = (0..<5).map { Account(name: "A\($0)", configDir: "/f/\($0)") }
         let snaps: [UUID: UsageSnapshot] = [
             accounts[0].id: snapshot(session: 90, weekly: 10),
@@ -179,8 +268,10 @@ private func snapshot(session: Double, sessionReset: Date? = nil, weekly: Double
             accounts[2].id: snapshot(session: 0, weekly: 100),
             accounts[3].id: snapshot(session: 20, weekly: 20),
         ]
-        let order = accounts.popoverOrder(current: accounts[2].id, now: reset.addingTimeInterval(-60)) { snaps[$0] }
+        let order = accounts.popoverOrder(inUse: [accounts[2].id: 5], now: reset.addingTimeInterval(-60)) { snaps[$0] }
         #expect(order.map(\.name) == ["A2", "A1", "A3", "A0", "A4"])
+        let two = accounts.popoverOrder(inUse: [accounts[2].id: 5, accounts[4].id: 9], now: reset) { snaps[$0] }
+        #expect(two.prefix(2).map(\.name) == ["A4", "A2"])
     }
 
     @Test func equalPercentSortsByWhenAllTopLimitsReset() {
@@ -192,7 +283,7 @@ private func snapshot(session: Double, sessionReset: Date? = nil, weekly: Double
             accounts[1].id: snapshot(session: 100, sessionReset: now + 7200, weekly: 30, weeklyReset: now + 80_000),
             accounts[2].id: snapshot(session: 100, weekly: 0),
         ]
-        let order = accounts.popoverOrder(current: nil, now: now) { snaps[$0] }
+        let order = accounts.popoverOrder(inUse: [:], now: now) { snaps[$0] }
         #expect(order.map(\.name) == ["A1", "A0", "A2"])
     }
 
@@ -215,9 +306,9 @@ private func snapshot(session: Double, sessionReset: Date? = nil, weekly: Double
 @Suite struct StateTests {
     @Test func decodesExistingFileShape() throws {
         let json = """
-        {"accounts": [{"configDir": "/Users/u/.claude-accounts/arc", "id": "22DC015A-9C30-40EA-83A2-66CB26D30915",
-          "identity": {"email": "me@x.edu", "orgId": "o1", "orgName": "ARC", "subscriptionType": "team"},
-          "isDefault": false, "name": "ARC", "paused": false}],
+        {"accounts": [{"configDir": "/Users/u/.claude-accounts/work", "id": "22DC015A-9C30-40EA-83A2-66CB26D30915",
+          "identity": {"email": "me@x.edu", "orgId": "o1", "orgName": "Example Org", "subscriptionType": "team"},
+          "isDefault": false, "name": "Work", "paused": false}],
          "defaultAccountChecked": true, "lastCurrentAccountID": "22DC015A-9C30-40EA-83A2-66CB26D30915",
          "refreshMinutes": 10,
          "runtime": {"22DC015A-9C30-40EA-83A2-66CB26D30915": {"lastAttempt": "2026-10-26T03:01:57Z", "lastGood": {"asOf": "2026-10-26T03:01:58Z",
@@ -225,8 +316,8 @@ private func snapshot(session: Double, sessionReset: Date? = nil, weekly: Double
         """
         let state = try JSONDecoder().decode(AppState.self, from: Data(json.utf8))
         let account = try #require(state.accounts.first)
-        #expect(account.name == "ARC" && account.configDir == "/Users/u/.claude-accounts/arc")
-        #expect(account.identity == Identity(email: "me@x.edu", orgId: "o1", orgName: "ARC", subscriptionType: "team"))
+        #expect(account.name == "Work" && account.configDir == "/Users/u/.claude-accounts/work")
+        #expect(account.identity == Identity(email: "me@x.edu", orgId: "o1", orgName: "Example Org", subscriptionType: "team"))
         #expect(account.identity?.plan == "Team")
         #expect(state.lastCurrentAccountID == account.id)
     }
@@ -236,7 +327,7 @@ private func snapshot(session: Double, sessionReset: Date? = nil, weekly: Double
         defer { try? FileManager.default.removeItem(at: dir) }
         let url = dir.appendingPathComponent("state.json")
         var state = AppState()
-        state.accounts = [Account(name: "ARC", configDir: "/a")]
+        state.accounts = [Account(name: "Work", configDir: "/a")]
         try state.save(to: url)
         #expect(AppState.load(from: url) == state)
         try #"{"accounts": [{"id": "#.write(to: url, atomically: true, encoding: .utf8)
@@ -363,10 +454,9 @@ private func fixtureData() -> (accounts: [Account], results: [UUID: ProbeResult]
 }
 
 @Suite struct ForecastTests {
-    func make(current: String? = nil, history: UsageHistory = UsageHistory()) -> (Forecast, [Account]) {
+    func make(history: UsageHistory = UsageHistory()) -> (Forecast, [Account]) {
         let (accounts, results) = fixtureData()
-        let id = accounts.first { $0.name == current }?.id
-        return (Forecast.make(accounts: accounts, results: results, history: history, current: id, now: fixtureNow), accounts)
+        return (Forecast.make(accounts: accounts, results: results, history: history, now: fixtureNow), accounts)
     }
 
     @Test func matchesThePrototypeOnTheRealSnapshot() throws {
@@ -419,22 +509,12 @@ private func fixtureData() -> (accounts: [Account], results: [UUID: ProbeResult]
         var results = [a.id: ProbeResult(snapshot: weeklySnapshot(20, reset: fixtureNow + 2 * 3600, asOf: fixtureNow)),
                        b.id: ProbeResult(snapshot: weeklySnapshot(90, reset: fixtureNow + 100 * 3600, asOf: fixtureNow))]
         let refill = try #require(Forecast.make(accounts: [a, b], results: results, history: UsageHistory(),
-                                                current: nil, now: fixtureNow).refill)
+                                                now: fixtureNow).refill)
         // a gives one session (17 pp) before its reset and 100 pp after it; b gives its 10 pp.
         #expect(refill.date == fixtureNow + 100 * 3600 && abs(refill.room - 127) < 1e-9 && refill.refills == 1)
         #expect(abs(refill.perDay - 127 / (100.0 / 24)) < 1e-9)
         results[c.id] = ProbeResult(snapshot: weeklySnapshot(50, reset: nil, asOf: fixtureNow))
-        #expect(Forecast.make(accounts: [c], results: results, history: UsageHistory(), current: nil, now: fixtureNow).refill == nil)
-    }
-
-    @Test func nextIsTheUsableAccountWithTheMostRoomPerHour() {
-        func next(current: String) -> String? {
-            let (f, accounts) = make(current: current)
-            return accounts.first { $0.id == f.next }?.name
-        }
-        #expect(next(current: "hotel") == nil)
-        #expect(next(current: "golf") == "hotel")
-        #expect(next(current: "charlie") == "hotel")
+        #expect(Forecast.make(accounts: [c], results: results, history: UsageHistory(), now: fixtureNow).refill == nil)
     }
 
     @Test func oneLoginInTwoFoldersIsOneAccount() {
@@ -442,52 +522,32 @@ private func fixtureData() -> (accounts: [Account], results: [UUID: ProbeResult]
         let copy = Account(name: "copy", configDir: "", identity: accounts[0].identity)
         accounts.append(copy)
         results[copy.id] = results[accounts[0].id]
-        let f = Forecast.make(accounts: accounts, results: results, history: UsageHistory(), current: nil, now: fixtureNow)
+        let f = Forecast.make(accounts: accounts, results: results, history: UsageHistory(), now: fixtureNow)
         #expect(f.accounts == 8 && f.left == 359)
     }
 
     @Test func aPassedResetRefillsAndExpiresAWeekLater() {
         let (accounts, results) = fixtureData()
         let reset = at(1793840399.56941)
-        let later = Forecast.make(accounts: accounts, results: results, history: UsageHistory(), current: nil, now: reset + 60)
+        let later = Forecast.make(accounts: accounts, results: results, history: UsageHistory(), now: reset + 60)
         #expect(later.left == 359 - 35 + 100)
-        #expect(later.lastReset == reset + UsageHistory.week)
     }
 
     @Test func noForecastUntilEveryAccountHasNumbers() {
         var (accounts, results) = fixtureData()
         results[accounts[3].id] = nil
-        #expect(Forecast.make(accounts: accounts, results: results, history: UsageHistory(), current: nil, now: fixtureNow).accounts == 0)
+        #expect(Forecast.make(accounts: accounts, results: results, history: UsageHistory(), now: fixtureNow).accounts == 0)
         results[accounts[3].id] = ProbeResult(error: "Not signed in", signedOut: true)
-        #expect(Forecast.make(accounts: accounts, results: results, history: UsageHistory(), current: nil, now: fixtureNow).accounts == 7)
+        #expect(Forecast.make(accounts: accounts, results: results, history: UsageHistory(), now: fixtureNow).accounts == 7)
         accounts.append(Account(name: "new", configDir: ""))
         results[accounts[8].id] = ProbeResult(error: "Timed out waiting for claude")
-        #expect(Forecast.make(accounts: accounts, results: results, history: UsageHistory(), current: nil, now: fixtureNow).accounts == 0)
+        #expect(Forecast.make(accounts: accounts, results: results, history: UsageHistory(), now: fixtureNow).accounts == 0)
     }
 
     @Test func aResetAtTheEndOfTheWeekCounts() {
-        let lot = Forecast.Lot(ids: [UUID()], asOf: fixtureNow, used: 50, room: 50, reset: fixtureNow + UsageHistory.week - 60)
+        let lot = Forecast.Lot(asOf: fixtureNow, used: 50, room: 50, reset: fixtureNow + UsageHistory.week - 60)
         let simulation = Simulation(lots: [lot], start: fixtureNow, sessionSize: 17, pattern: nil, calendar: .current)
         #expect(simulation.run(pace: 0).unused == 50)
-    }
-
-    @Test func theAccountInUseKeepsItsPlaceAfterAFailedProbe() {
-        let (accounts, results) = fixtureData()
-        let current = accounts.first { $0.name == "alpha" }!
-        var failed = results
-        failed[current.id]?.error = "Rate limited"
-        let f = Forecast.make(accounts: accounts, results: failed, history: UsageHistory(), current: current.id, now: fixtureNow)
-        #expect(f.next == nil)
-    }
-
-    @Test func theOtherFolderOfTheAccountInUseIsNeverNext() {
-        var (accounts, results) = fixtureData()
-        let best = accounts.first { $0.name == "hotel" }!
-        let twin = Account(name: "twin", configDir: "", identity: best.identity)
-        accounts.append(twin)
-        results[twin.id] = ProbeResult(snapshot: results[best.id]?.snapshot.map { var s = $0; s.asOf -= 60; return s })
-        let f = Forecast.make(accounts: accounts, results: results, history: UsageHistory(), current: twin.id, now: fixtureNow)
-        #expect(f.next == nil)
     }
 
     @Test func alertsWhenNoAccountIsUsable() {
@@ -496,15 +556,169 @@ private func fixtureData() -> (accounts: [Account], results: [UUID: ProbeResult]
         for account in accounts {
             results[account.id] = ProbeResult(snapshot: weeklySnapshot(100, reset: fixtureNow + 86400, asOf: fixtureNow))
         }
-        let f = Forecast.make(accounts: accounts, results: results, history: UsageHistory(), current: nil, now: fixtureNow)
-        #expect(f.alert && f.next == nil && f.left == 0)
+        let f = Forecast.make(accounts: accounts, results: results, history: UsageHistory(), now: fixtureNow)
+        #expect(f.alert && f.left == 0)
     }
 
     static func lots(_ accounts: [Account], _ results: [UUID: ProbeResult]) -> [Forecast.Lot] {
         zip(accounts, fixture).map { account, f in
-            var lot = Forecast.Lot(ids: [account.id], asOf: at(f.5), used: f.1, room: 100 - f.1, reset: at(f.2))
+            var lot = Forecast.Lot(asOf: at(f.5), used: f.1, room: 100 - f.1, reset: at(f.2))
             if let end = f.4.map(at), end > fixtureNow { (lot.sessionUsed, lot.sessionEnd) = (17 * f.3 / 100, end) }
             return lot
         }
+    }
+}
+
+@Suite struct BurnTests {
+    /// Files written by the test are modified now, and files unchanged for 5 hours are skipped.
+    let now = Date(timeIntervalSince1970: Date().timeIntervalSince1970.rounded())
+
+    func line(_ id: String, _ model: String, minutesAgo: Double, output: Int, write1h: Int = 0) -> String {
+        let stamp = Date(timeIntervalSince1970: now.timeIntervalSince1970 - minutesAgo * 60).formatted(.iso8601)
+        return #"{"type":"assistant","timestamp":"\#(stamp)","message":{"id":"\#(id)","model":"\#(model)","content":[{"type":"text","text":"secret \"usage\""}],"usage":{"input_tokens":0,"output_tokens":\#(output),"cache_read_input_tokens":0,"cache_creation_input_tokens":\#(write1h),"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":\#(write1h)}}}}"#
+    }
+
+    @Test func pricesRepliesByModel() {
+        let opus = BurnPrice.Usage(outputTokens: 1_000_000)
+        #expect(abs(BurnPrice.pp(model: "claude-opus-5-5", usage: opus) - 20 * 0.0717) < 1e-9)
+        let fable = BurnPrice.Usage(cacheCreationInputTokens: 1_000_000,
+                                    cacheCreation: .init(ephemeral5mInputTokens: 0, ephemeral1hInputTokens: 1_000_000))
+        #expect(abs(BurnPrice.pp(model: "claude-fable-5-2", usage: fable) - 16 * 0.176) < 1e-9)
+        #expect(BurnMeter.projectFolder("/private/tmp/a.b/c d") == "-private-tmp-a-b-c-d")
+    }
+
+    @Test func readsAppendedLinesOnce() async throws {
+        let projects = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: projects) }
+        let dir = projects.appendingPathComponent(BurnMeter.projectFolder("/w"))
+        try FileManager.default.createDirectory(at: dir.appendingPathComponent("s1/subagents"), withIntermediateDirectories: true)
+        let main = dir.appendingPathComponent("s1.jsonl")
+        let lines = [line("old", "claude-opus-5-5", minutesAgo: 400, output: 1_000_000),
+                     line("m1", "claude-opus-5-5", minutesAgo: 120, output: 500_000),
+                     line("m1", "claude-opus-5-5", minutesAgo: 120, output: 500_000),
+                     line("m2", "<synthetic>", minutesAgo: 1, output: 0),
+                     line("m3", "claude-fable-5-2", minutesAgo: 10, output: 100_000)]
+        try (lines.joined(separator: "\n") + "\n").write(to: main, atomically: true, encoding: .utf8)
+        try (line("a1", "claude-opus-5-5", minutesAgo: 5, output: 1_000_000) + "\n")
+            .write(to: dir.appendingPathComponent("s1/subagents/agent-1.jsonl"), atomically: true, encoding: .utf8)
+
+        let meter = BurnMeter()
+        let first = await meter.update([("s1", "/w", projects.path)], now: now)
+        let burn = try #require(first["s1"])
+        let opus = 0.5 * 20 * 0.0717, agent = 20 * 0.0717, fable = 0.1 * 40 * 0.176
+        #expect(abs((burn.rate[.opus] ?? 0) - max(agent * 2, (opus + agent) / 5)) < 1e-9)
+        #expect(abs((burn.rate[.fable] ?? 0) - max(fable * 2, fable / 5)) < 1e-9)
+        #expect(burn.family == .fable && burn.lastReply.map { abs($0.timeIntervalSince(now) + 600) < 1 } == true)
+        #expect(burn.subagentsActive)
+
+        let handle = try FileHandle(forWritingTo: main)
+        try handle.seekToEnd()
+        try handle.write(contentsOf: Data((line("m4", "claude-fable-5-2", minutesAgo: 0, output: 100_000) + "\n").utf8))
+        try handle.close()
+        let second = try #require(await meter.update([("s1", "/w", projects.path)], now: now)["s1"])
+        #expect(abs((second.rate[.fable] ?? 0) - 2 * fable * 2) < 1e-9)
+        #expect(await meter.update([], now: now).isEmpty)
+        // A session that returns is read again from 5 hours back.
+        let back = try #require(await meter.update([("s1", "/w", projects.path)], now: now)["s1"])
+        #expect(back.family == .fable && abs((back.rate[.fable] ?? 0) - 2 * fable * 2) < 1e-9)
+    }
+}
+
+@Suite struct BalanceTests {
+    let now = Date(timeIntervalSince1970: 1_800_000_000)
+    let size = 17.0
+
+    func snap(session: Double, weekly: Double, weeklyHours: Double, fable: Double?) -> UsageSnapshot {
+        var limits = [UsageLimit(kind: "session", percent: session, resetsAt: now + 2 * 3600),
+                      UsageLimit(kind: "weekly_all", percent: weekly, resetsAt: now + weeklyHours * 3600)]
+        if let fable {
+            var limit = UsageLimit(kind: "weekly_scoped", percent: fable, resetsAt: now + weeklyHours * 3600, model: "Fable")
+            limit.allowance = 50
+            limits.append(limit)
+        }
+        return UsageSnapshot(limits: limits, asOf: now)
+    }
+
+    @Test func roomCountsFableShareAndSessionWindows() {
+        let room = Room(snap(session: 50, weekly: 60, weeklyHours: 30, fable: 90), size: size, now: now)
+        #expect(room.weekly == 40 && room.fable == 5 && room.session == 8.5 && room.hours == 30 && !room.resetsSoon)
+        // 8.5 now, then windows from +2 h: ceil(28 / 5) = 6 more, capped by the weekly room.
+        #expect(room.usable == 40)
+        let late = Room(snap(session: 0, weekly: 10, weeklyHours: 4, fable: nil), size: size, now: now)
+        #expect(late.fable == 90 && late.usable == min(90, 17 + 17) && late.resetsSoon)
+    }
+
+    @Test func anUnusedFableLimitStillCapsFableRoom() {
+        var s = snap(session: 0, weekly: 40, weeklyHours: 30, fable: 0)
+        s.limits[2].isActive = false
+        #expect(Room(s, size: size, now: now).fable == 50)
+    }
+
+    @Test func fableGoesWhereFableRoomIsAndOpusElsewhere() {
+        let a = UUID(), b = UUID()
+        let rooms = [a: Room(snap(session: 0, weekly: 30, weeklyHours: 48, fable: 100), size: size, now: now),
+                     b: Room(snap(session: 0, weekly: 30, weeklyHours: 48, fable: 20), size: size, now: now)]
+        let advice = Balancer.advise(rooms: rooms, order: [a, b], live: [], size: size, now: now)
+        #expect(advice.next[.fable] == b && advice.next[.opus] == a)
+    }
+
+    @Test func aSessionNearItsCapMovesAndAnIdleOneMovesOnResume() {
+        let a = UUID(), b = UUID()
+        let rooms = [a: Room(snap(session: 95, weekly: 50, weeklyHours: 100, fable: 50), size: size, now: now),
+                     b: Room(snap(session: 0, weekly: 10, weeklyHours: 20, fable: 0), size: size, now: now)]
+        let busy = Balancer.Live(sessionId: "busy", account: a, burn: Burn(rate: [.fable: 3], family: .fable, lastReply: now))
+        let advice = Balancer.advise(rooms: rooms, order: [a, b], live: [busy], size: size, now: now)
+        let cap = advice.sessions["busy"]?.cap
+        #expect(cap?.limit == "session" && abs((cap?.seconds ?? 0) - 0.85 / 3 * 3600) < 1)
+        #expect(advice.sessions["busy"]?.move?.target == b && advice.sessions["busy"]?.move?.when == .soon)
+
+        let idle = Balancer.Live(sessionId: "idle", account: a,
+                                 burn: Burn(rate: [.opus: 1], family: .opus, lastReply: now - 7200))
+        // Both accounts have only Opus room: a 50 pp over 160 h, b 20 pp that expire in 20 h.
+        let fresh = [a: Room(snap(session: 0, weekly: 50, weeklyHours: 160, fable: 100), size: size, now: now),
+                     b: Room(snap(session: 0, weekly: 80, weeklyHours: 20, fable: 100), size: size, now: now)]
+        let later = Balancer.advise(rooms: fresh, order: [a, b], live: [idle], size: size, now: now)
+        #expect(later.sessions["idle"]?.move?.target == b && later.sessions["idle"]?.move?.when == .onResume)
+        let warm = Balancer.Live(sessionId: "idle", account: a, burn: Burn(rate: [.opus: 1], family: .opus, lastReply: now))
+        #expect(Balancer.advise(rooms: fresh, order: [a, b], live: [warm], size: size, now: now).sessions["idle"]?.move == nil)
+        // Its main thread waits on subagents: no hint to quit it.
+        let waiting = Balancer.Live(sessionId: "idle", account: a, burn: idle.burn, busy: true)
+        #expect(Balancer.advise(rooms: fresh, order: [a, b], live: [waiting], size: size, now: now).sessions["idle"]?.move == nil)
+    }
+
+    @Test func aLimitThatResetsFirstIsNoCap() {
+        let a = UUID()
+        // 0.85 pp of session room at 3 pp/h lasts 17 min, but the window closes in 5 min.
+        var s = snap(session: 95, weekly: 50, weeklyHours: 100, fable: nil)
+        s.limits[0].resetsAt = now + 300
+        let rooms = [a: Room(s, size: size, now: now)]
+        let live = Balancer.Live(sessionId: "x", account: a, burn: Burn(rate: [.opus: 3], family: .opus, lastReply: now))
+        let cap = Balancer.advise(rooms: rooms, order: [a], live: [live], size: size, now: now).sessions["x"]?.cap
+        #expect(cap?.limit == "week" && abs((cap?.seconds ?? 0) - 50.0 / 3 * 3600) < 1)
+    }
+
+    @Test func readsTheFableAllowanceFromTheUsageCache() throws {
+        let json = #"{"cachedUsageUtilization":{"fetchedAtMs":1,"utilization":{"weekly_scoped_shares":[{"limit_index":2,"used_percent_of_weekly":15,"allowance_percent_of_weekly":50}]}}}"#
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let config = try decoder.decode(GlobalConfig.self, from: Data(json.utf8))
+        var snapshot = snap(session: 0, weekly: 20, weeklyHours: 10, fable: 30)
+        config.applyAllowances(to: &snapshot)
+        #expect(snapshot.limits[2].allowance == 50 && snapshot.limits[0].allowance == nil)
+    }
+}
+
+@Suite struct CachedUsageTests {
+    @Test func cachedLimitsStandInWithTheirFetchTime() throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let path = dir.appendingPathComponent(".claude.json").path
+        let json = #"{"cachedUsageUtilization":{"fetchedAtMs":1800000000000,"utilization":{"limits":[{"kind":"session","percent":43,"resets_at":"2027-01-15T10:00:00+00:00","scope":null,"is_active":true},{"kind":"weekly_scoped","percent":96,"resets_at":null,"scope":{"model":{"display_name":"Fable"}}}],"weekly_scoped_shares":[{"limit_index":1,"allowance_percent_of_weekly":50}]}}}"#
+        try json.write(toFile: path, atomically: true, encoding: .utf8)
+        let snapshot = try #require(GlobalConfig.read(path)?.cachedSnapshot())
+        #expect(snapshot.asOf == Date(timeIntervalSince1970: 1_800_000_000))
+        #expect(snapshot.limits.map(\.kind) == ["session", "weekly_scoped"] && snapshot.limits[0].isActive)
+        #expect(snapshot.limits[1].model == "Fable" && snapshot.limits[1].allowance == 50 && snapshot.limits[1].percent == 96)
+        #expect(GlobalConfig.read(dir.appendingPathComponent("missing").path)?.cachedSnapshot() == nil)
     }
 }

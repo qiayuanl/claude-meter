@@ -5,8 +5,6 @@ import Foundation
 public struct Forecast: Sendable, Equatable {
     /// One account's weekly room. It is lost at the weekly reset, which refills it to 100 pp.
     struct Lot: Equatable {
-        /// The account folders signed in to the account; the first has the newest snapshot.
-        var ids: [UUID]
         var asOf: Date
         /// Weekly percent used.
         var used: Double
@@ -16,11 +14,8 @@ public struct Forecast: Sendable, Equatable {
         /// pp of weekly room used in the open 5-hour session window.
         var sessionUsed = 0.0
         var sessionEnd: Date?
-        /// The snapshot is at most 30 min old and has no error.
-        var fresh = false
         /// The known numbers leave at least 1 pp of weekly room and of session room.
         var available = false
-        var usable: Bool { fresh && available }
     }
 
     /// The result of one simulation.
@@ -60,10 +55,6 @@ public struct Forecast: Sendable, Equatable {
     public var paceIsLowerBound = true
     /// The simulation at `pace`.
     public var outcome: Outcome?
-    /// The last weekly reset in the next 7 days.
-    public var lastReset: Date?
-    /// The account to switch to. Nil when the account in use stays the best choice.
-    public var next: UUID?
     /// No account is usable now, or the pool runs out within 24 h.
     public var alert = false
 
@@ -72,7 +63,7 @@ public struct Forecast: Sendable, Equatable {
     /// The forecast for the accounts' latest results. Empty until every account that is signed in has a
     /// snapshot: the measured pace covers all accounts, so a partial pool would run out too soon.
     public static func make(accounts: [Account], results: [UUID: ProbeResult], history: UsageHistory,
-                            current: UUID?, now: Date, calendar: Calendar = .current) -> Forecast {
+                            now: Date, calendar: Calendar = .current) -> Forecast {
         let size = history.sessionSize
         func key(_ account: Account) -> String { account.identity?.key ?? account.id.uuidString }
         var lots: [String: Lot] = [:], order: [String] = []
@@ -81,7 +72,7 @@ public struct Forecast: Sendable, Equatable {
             guard !result.signedOut else { continue }
             guard let snapshot = result.snapshot else { return Forecast() }
             guard let weekly = snapshot.weekly else { continue }
-            var lot = Lot(ids: [account.id], asOf: snapshot.asOf, used: weekly.percent)
+            var lot = Lot(asOf: snapshot.asOf, used: weekly.percent)
             if var reset = weekly.resetsAt {
                 if reset > now { lot.room = max(0, 100 - weekly.percent) }
                 while reset <= now { (reset, lot.used) = (reset + UsageHistory.week, 0) }
@@ -90,11 +81,9 @@ public struct Forecast: Sendable, Equatable {
             if let session = snapshot.session, let end = session.resetsAt, end > now {
                 (lot.sessionUsed, lot.sessionEnd) = (size * session.percent / 100, end)
             }
-            lot.fresh = result.fresh(at: now) != nil
             lot.available = lot.room >= 1 && size - lot.sessionUsed >= 1
             if let other = lots[key(account)] {
-                guard snapshot.asOf > other.asOf else { lots[key(account)]?.ids.append(account.id); continue }
-                lot.ids += other.ids
+                guard snapshot.asOf > other.asOf else { continue }
             } else {
                 order.append(key(account))
             }
@@ -108,7 +97,6 @@ public struct Forecast: Sendable, Equatable {
         f.steadyLeft = pool.reduce(0) { total, lot in
             total + (lot.reset.map { 100 * min(1, max(0, $0.timeIntervalSince(now) / UsageHistory.week)) } ?? 100)
         }
-        f.lastReset = pool.compactMap(\.reset).max()
         let measured = history.pace(at: now)
         f.pace = measured ?? paceLowerBound(pool, now: now)
         f.paceIsLowerBound = measured == nil || history.paceIsLowerBound(at: now)
@@ -124,14 +112,6 @@ public struct Forecast: Sendable, Equatable {
             let refills = pool.filter { $0.reset.map { $0 < reset } ?? false }.count
             return Refill(date: reset, room: served[j], perDay: served[j] / days, refills: refills)
         }.min { $0.perDay < $1.perDay }
-
-        // The account in use stays while its numbers leave room, even when its last probe failed.
-        let inUse = accounts.first { $0.id == current }.flatMap { lots[key($0)] }
-        let rho = { (lot: Lot) in simulation.rho(lot, step: 0) }
-        if let best = pool.filter(\.usable).max(by: { rho($0) < rho($1) }), best.ids != inUse?.ids,
-           !(inUse?.available == true && rho(best) < 1.5 * (inUse.map(rho) ?? 0)) {
-            f.next = best.ids.first
-        }
         let blocked = !pool.isEmpty && pool.allSatisfy { !$0.available }
         let soon = f.outcome.flatMap { $0.runsOut ? $0.runOut : nil }.map { $0 < now + 86400 } ?? false
         f.alert = blocked || soon

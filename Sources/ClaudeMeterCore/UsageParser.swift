@@ -3,16 +3,23 @@ import Foundation
 /// Parses the JSON lines printed by `claude -p /usage --output-format stream-json --verbose`.
 /// Lines that are not JSON, and unknown keys, are ignored.
 public enum UsageParser {
+    /// A limit as the /usage report and Claude Code's usage cache write it.
+    struct Limit: Decodable {
+        struct Scope: Decodable { var model: Model? }
+        struct Model: Decodable { var displayName: String? }
+        var kind: String, percent: Double, resetsAt: String?, isActive: Bool?, scope: Scope?
+
+        var usageLimit: UsageLimit {
+            UsageLimit(kind: kind, percent: percent, resetsAt: resetsAt.flatMap(UsageParser.parseDate),
+                       model: scope?.model?.displayName, isActive: isActive ?? false)
+        }
+    }
+
     private struct Line: Decodable {
         struct Message: Decodable { var content: [Content]? }
         struct Content: Decodable { var type: String?, text: String? }
         struct Report: Decodable { var rateLimits: RateLimits? }
         struct RateLimits: Decodable { var limits: [Limit], extraUsage: ExtraUsage? }
-        struct Limit: Decodable {
-            var kind: String, percent: Double, resetsAt: String?, isActive: Bool?, scope: Scope?
-        }
-        struct Scope: Decodable { var model: Model? }
-        struct Model: Decodable { var displayName: String? }
         var type: String?, message: Message?, usageReport: Report?, result: String?
     }
 
@@ -28,10 +35,7 @@ public enum UsageParser {
         let resultText = lines.last { $0.type == "result" }?.result ?? ""
         var result = ProbeResult()
         if let report = assistant.compactMap(\.usageReport?.rateLimits).last {
-            let limits = report.limits.map {
-                UsageLimit(kind: $0.kind, percent: $0.percent, resetsAt: $0.resetsAt.flatMap(parseDate),
-                           model: $0.scope?.model?.displayName, isActive: $0.isActive ?? false)
-            }
+            let limits = report.limits.map(\.usageLimit)
             result.snapshot = UsageSnapshot(limits: limits, extraUsage: report.extraUsage, asOf: now)
         } else {
             // Raw output only when no line is JSON, e.g. "env: node: No such file or directory".
@@ -62,13 +66,37 @@ public struct GlobalConfig: Decodable {
         /// Identity key (see `Identity.key`) of the login.
         public var key: String? { Identity(email: emailAddress, orgId: organizationUuid).key }
     }
-    struct UsageCache: Decodable { var fetchedAtMs: Double? }
+    struct UsageCache: Decodable {
+        struct Utilization: Decodable { var limits: [UsageParser.Limit]?, weeklyScopedShares: [Share]? }
+        /// `limitIndex` points into the limits of the /usage report.
+        struct Share: Decodable { var limitIndex: Int, allowancePercentOfWeekly: Double? }
+        var fetchedAtMs: Double?, utilization: Utilization?
+    }
     public var oauthAccount: OAuthAccount?
     var cachedUsageUtilization: UsageCache?
 
     public static func read(_ path: String) -> GlobalConfig? {
         guard let data = FileManager.default.contents(atPath: path) else { return nil }
-        return try? JSONDecoder().decode(GlobalConfig.self, from: data)
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        return try? decoder.decode(GlobalConfig.self, from: data)
+    }
+
+    /// The limits Claude Code fetched last, as of that fetch. Nil without limits.
+    func cachedSnapshot() -> UsageSnapshot? {
+        guard let limits = cachedUsageUtilization?.utilization?.limits, !limits.isEmpty, let asOf = usageFetchedAt
+        else { return nil }
+        var snapshot = UsageSnapshot(limits: limits.map(\.usageLimit), asOf: asOf)
+        applyAllowances(to: &snapshot)
+        return snapshot
+    }
+
+    /// Sets the allowance of each weekly_scoped limit that the cached usage names.
+    func applyAllowances(to snapshot: inout UsageSnapshot) {
+        for share in cachedUsageUtilization?.utilization?.weeklyScopedShares ?? []
+        where snapshot.limits.indices.contains(share.limitIndex) && snapshot.limits[share.limitIndex].kind == "weekly_scoped" {
+            snapshot.limits[share.limitIndex].allowance = share.allowancePercentOfWeekly
+        }
     }
 
     /// When Claude Code last fetched the usage numbers it serves.

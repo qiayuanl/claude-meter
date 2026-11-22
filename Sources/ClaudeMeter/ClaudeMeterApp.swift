@@ -15,11 +15,31 @@ enum Entry {
             Task { exit(await probeOnce(folder: args[i + 1]) ? 0 : 1) }
             dispatchMain()
         }
+        if args.contains("--sessions") {
+            Task { await printSessions(); exit(0) }
+            dispatchMain()
+        }
         if let i = args.firstIndex(of: "--render-previews"), i + 1 < args.count {
             do { try Previews.render(to: URL(filePath: args[i + 1])) } catch { print(error); exit(1) }
             exit(0)
         }
         ClaudeMeterApp.main()
+    }
+
+    /// `--sessions`: prints each live session's config folder, model family and burn (pp per hour).
+    /// Reads session files and transcripts only; runs no `claude`.
+    static func printSessions() async {
+        let state = AppState.load()
+        let sessions = SessionDetector.scan(accounts: state.accounts, homeAccount: nil)
+        let burns = await BurnMeter().update(burnInput(sessions), now: Date())
+        for s in sessions {
+            let burn = s.session.sessionId.flatMap { burns[$0] } ?? Burn()
+            let rates = ModelFamily.allCases.compactMap { f in burn.rate[f].map { "\(f.title) " + String(format: "%.2f", $0) } }
+            let idle = burn.lastReply.map { String(format: "idle %.0f min", Date().timeIntervalSince($0) / 60) } ?? "no reply in 5 h"
+            print([String(s.session.pid), (s.folder as NSString).lastPathComponent, s.session.name ?? s.session.cwd ?? "",
+                   rates.isEmpty ? "0" : rates.joined(separator: ", "), idle, burn.subagentsActive ? "subagents" : ""]
+                .filter { !$0.isEmpty }.joined(separator: " | "))
+        }
     }
 
     /// `--probe-once <folder>`: prints the parsed result of one probe as JSON. True on success.
@@ -56,14 +76,24 @@ func warningColor(_ percent: Double) -> Color? {
     percent >= 95 ? .red : percent >= 80 ? .orange : nil
 }
 
-/// Gauge and tightest percent of the account in use, as an NSImage because a MenuBarExtra label
-/// drops SwiftUI colors: a template below 80 % (AppKit tints it), else orange or red as drawn.
+/// Gauge and tightest percent, as an NSImage because a MenuBarExtra label drops SwiftUI colors: a
+/// template below 80 % (AppKit tints it), else orange or red as drawn. With live sessions, the highest
+/// percent among their accounts, because that account runs out first; else the last account in use.
 struct MenuBarLabel: View {
     let model: AppModel
 
+    /// The account shown and its fresh percent, nil without one.
+    private var shown: (account: Account?, percent: Double?) {
+        let now = model.now
+        let ids = model.inUse.isEmpty ? [model.currentID].compactMap { $0 } : Array(model.inUse.keys)
+        let top = ids.compactMap { id in
+            model.results[id]?.fresh(at: now)?.tightestPercent(at: now).map { (id: id, percent: $0) }
+        }.max { $0.percent < $1.percent }
+        return (model.account(top?.id ?? (ids.count == 1 ? ids[0] : nil)), top?.percent)
+    }
+
     var body: some View {
-        let account = model.account(model.currentID)
-        let percent = account.flatMap { model.results[$0.id]?.fresh(at: model.now) }?.tightestPercent(at: model.now)
+        let (account, percent) = shown
         let text = (percent.map { "\(Int($0.rounded()))%" } ?? "–") + (model.forecast.alert ? "!" : "")
         Image(nsImage: Self.render(percent: percent ?? 0, text: text))
             .accessibilityLabel(["Claude usage", account?.name, text].compactMap { $0 }.joined(separator: " "))

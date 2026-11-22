@@ -133,7 +133,7 @@ struct AddAccountSheet: View {
             } else if accountID != nil {
                 Text("Finish signing in with your browser. Waiting for sign-in…")
             } else {
-                TextField("Name, for example ARC", text: $name)
+                TextField("Name, for example Work", text: $name)
                 Text("ClaudeMeter creates a folder in ~/.claude-accounts and opens Terminal to sign in.")
                     .font(.caption).foregroundStyle(.secondary)
             }

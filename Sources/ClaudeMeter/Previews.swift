@@ -31,7 +31,7 @@ enum Previews {
         .light, to: dir.appending(path: "menubar.png"))
     }
 
-    /// Four accounts in an order that the popover sorts; "Personal" is in use.
+    /// Four accounts in an order that the popover sorts; "Personal" is in use by two sessions.
     private static func demoModel() -> AppModel {
         func limit(_ kind: String, _ percent: Double, minutes: Double?, model: String? = nil) -> UsageLimit {
             UsageLimit(kind: kind, percent: percent, resetsAt: minutes.map { now + $0 * 60 }, model: model)
@@ -53,7 +53,14 @@ enum Previews {
         for (account, d) in zip(state.accounts, demo) {
             results[account.id] = ProbeResult(snapshot: UsageSnapshot(limits: d.limits, asOf: now - 120))
         }
-        return AppModel(demo: state, results: results, currentID: state.accounts[2].id, now: now)
+        let ms = now.timeIntervalSince1970 * 1000
+        let sessions = [
+            LiveSession(pid: 1, sessionId: "a", cwd: "/Users/alex/code/meter", updatedAt: ms - 5_000, name: "Fix the sort order", status: "busy"),
+            LiveSession(pid: 2, sessionId: "b", cwd: "/Users/alex/code/robot-sim", updatedAt: ms - 600_000, status: "idle"),
+        ].map { AttributedSession(session: $0, owner: .account(state.accounts[2].id)) }
+        let burns = ["a": Burn(rate: [.fable: 2.4], family: .fable, lastReply: now - 5),
+                     "b": Burn(rate: [.opus: 0.3], family: .opus, lastReply: now - 600)]
+        return AppModel(demo: state, results: results, sessions: sessions, burns: burns, now: now)
     }
 
     private static func save(_ view: some View, _ scheme: ColorScheme, to url: URL) throws {

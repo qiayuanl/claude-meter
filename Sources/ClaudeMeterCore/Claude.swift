@@ -9,6 +9,11 @@ public enum Paths {
     /// Working directory of every child `claude` process.
     public static let probeDir = support.appendingPathComponent("probe")
     public static let accountsRoot = home + "/.claude-accounts"
+    /// The file that names the config folder `cl` without an account name opens for a session of `family`:
+    /// one line, an account's `configDir`. Missing when no account is usable; removed when ClaudeMeter quits.
+    public static func nextAccountFile(_ family: ModelFamily) -> URL {
+        support.appendingPathComponent("next-account-" + family.rawValue)
+    }
 }
 
 public struct ClaudeError: LocalizedError {
@@ -54,15 +59,21 @@ public struct Claude: Sendable {
         return env
     }
 
-    /// Runs `claude -p /usage`. The snapshot's `asOf` is the time Claude Code fetched the numbers.
+    /// Runs `claude -p /usage`. The snapshot's `asOf` is the time Claude Code fetched the numbers. When the
+    /// report cannot be read and the account is neither signed out nor rate limited, the limits Claude Code
+    /// fetched last stand in.
     public func usage(_ account: Account) async -> ProbeResult {
         let arguments = ["-p", "/usage", "--output-format", "stream-json", "--verbose",
                          "--no-session-persistence", "--strict-mcp-config"]
         do {
             let now = Date()
             var result = UsageParser.parse(try await runClaude(arguments, account), now: now)
-            if let fetched = GlobalConfig.read(account.globalConfigPath)?.usageFetchedAt {
-                result.snapshot?.asOf = min(fetched, now)
+            let config = GlobalConfig.read(account.globalConfigPath)
+            if let config, result.snapshot != nil {
+                if let fetched = config.usageFetchedAt { result.snapshot?.asOf = min(fetched, now) }
+                config.applyAllowances(to: &result.snapshot!)
+            } else if !result.signedOut, !result.rateLimited, let cached = config?.cachedSnapshot() {
+                result = ProbeResult(snapshot: cached)
             }
             return result
         } catch {
@@ -83,6 +94,9 @@ public struct Claude: Sendable {
     }
 
     private func runClaude(_ arguments: [String], _ account: Account) async throws -> String {
+        guard AccountSetup.safeToRun(configDir: account.configDir) else {
+            throw ClaudeError("Not run: its settings would delete shared conversations (cleanupPeriodDays below 36500)")
+        }
         let env = Self.environment(base: ProcessInfo.processInfo.environment, configDir: account.configDir,
                                    claude: path, home: Paths.home)
         return try await Self.runProcess(path, arguments, env: env, timeout: 30)
@@ -135,14 +149,41 @@ public struct Claude: Sendable {
 
 /// Creates account folders and the Terminal script that signs one in.
 public enum AccountSetup {
-    /// "My ARC Team" -> "my-arc-team", at most 40 characters.
+    /// "My Work Team" -> "my-work-team", at most 40 characters.
     static func slug(_ name: String) -> String {
         let words = name.lowercased().split { !($0.isLetter || $0.isNumber) }
         return words.isEmpty ? "account" : String(words.joined(separator: "-").prefix(40))
     }
 
-    /// Creates `<root>/<slug>` with mode 0700, adding a number when taken. Returns its path.
-    public static func createFolder(name: String, root: String = Paths.accountsRoot) throws -> String {
+    /// The entries of ~/.claude that every account folder links to, in this order: `settings.json` and
+    /// `plugins` give every account the same settings and plugins; `sessions` lets sessions of all accounts
+    /// find and message each other; `projects` holds conversations and auto-memory, so any account resumes
+    /// any conversation; `CLAUDE.md` and `skills` give them the same instructions.
+    static let sharedEntries = ["settings.json", "plugins", "sessions", "projects", "CLAUDE.md", "skills"]
+
+    /// True when the settings file sets cleanupPeriodDays to at least 36500 (100 years). Every Claude Code
+    /// session deletes conversations older than that (default 30 days) from its projects folder, so a folder
+    /// that shares `projects` must use settings that keep them.
+    public static func keepsConversations(settings path: String) -> Bool {
+        guard let data = FileManager.default.contents(atPath: path),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let days = (json["cleanupPeriodDays"] as? NSNumber)?.doubleValue else { return false }
+        return days >= 36500
+    }
+
+    /// True unless a Claude Code run in the folder could delete shared conversations: its projects is a link
+    /// and its settings do not keep conversations (see `keepsConversations`).
+    public static func safeToRun(configDir: String) -> Bool {
+        let projects = configDir + "/projects"
+        let isLink = (try? FileManager.default.destinationOfSymbolicLink(atPath: projects)) != nil
+        return !isLink || keepsConversations(settings: configDir + "/settings.json")
+    }
+
+    /// Creates `<root>/<slug>` with mode 0700, adding a number when taken, and links it to the entries
+    /// of `shared` (see `sharedEntries`) that exist; `projects` only when the shared settings set
+    /// cleanupPeriodDays to at least 36500 (`keepsConversations`). `sessions` is created in `shared` when missing. Returns its path.
+    public static func createFolder(name: String, root: String = Paths.accountsRoot,
+                                    shared: String = Account.home.configDir) throws -> String {
         let fm = FileManager.default
         let privateMode: [FileAttributeKey: Any] = [.posixPermissions: 0o700]
         try fm.createDirectory(atPath: root, withIntermediateDirectories: true, attributes: privateMode)
@@ -153,10 +194,18 @@ public enum AccountSetup {
             path = root + "/" + slug(name) + "-\(n)"
         }
         try fm.createDirectory(atPath: path, withIntermediateDirectories: false, attributes: privateMode)
+        try? fm.createDirectory(atPath: shared + "/sessions", withIntermediateDirectories: true, attributes: privateMode)
+        // Each link names the real location: a link through ~/.claude would make Claude Code treat a write
+        // as an edit of another config folder.
+        let keeps = keepsConversations(settings: shared + "/settings.json")
+        for entry in sharedEntries where fm.fileExists(atPath: shared + "/" + entry) && (entry != "projects" || keeps) {
+            let target = URL(fileURLWithPath: shared + "/" + entry).resolvingSymlinksInPath().path
+            try fm.createSymbolicLink(atPath: path + "/" + entry, withDestinationPath: target)
+        }
         return path
     }
 
-    static func quote(_ s: String) -> String { "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'" }
+    public static func quote(_ s: String) -> String { "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'" }
 
     /// A zsh script that runs `claude auth login` with the environment rules of `Claude.environment`.
     static func loginScript(configDir: String, claude: String) -> String {

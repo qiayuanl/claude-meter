@@ -50,6 +50,9 @@ public struct UsageLimit: Codable, Sendable, Equatable {
     /// Model a weekly_scoped limit applies to, e.g. "Fable".
     public var model: String?
     public var isActive = false
+    /// For a weekly_scoped limit: the share of the weekly limit it allows, in percent (Fable: 50).
+    /// Its use also counts toward the weekly limit.
+    public var allowance: Double?
 
     public init(kind: String, percent: Double, resetsAt: Date? = nil, model: String? = nil, isActive: Bool = false) {
         (self.kind, self.percent, self.resetsAt, self.model, self.isActive) = (kind, percent, resetsAt, model, isActive)
@@ -131,11 +134,12 @@ public struct ProbeResult: Encodable, Sendable {
 }
 
 extension [Account] {
-    /// Popover order: the account in use; then accounts with numbers, lowest tightest percent first and,
-    /// at equal percent, the one whose tightest limits reset first; then the rest; ties in user order.
-    public func popoverOrder(current: UUID?, now: Date, snapshot: (UUID) -> UsageSnapshot?) -> [Account] {
+    /// Popover order: the accounts in use, the one with the session updated last first (`inUse` maps
+    /// each to that time); then accounts with numbers, lowest tightest percent first and, at equal
+    /// percent, the one whose tightest limits reset first; then the rest; ties in user order.
+    public func popoverOrder(inUse: [UUID: Double], now: Date, snapshot: (UUID) -> UsageSnapshot?) -> [Account] {
         func key(_ a: Account, _ index: Int) -> (group: Int, percent: Double, resetsAt: Double, index: Int) {
-            if a.id == current { return (0, 0, 0, index) }
+            if let updated = inUse[a.id] { return (0, -updated, 0, index) }
             guard let s = snapshot(a.id), let p = s.tightestPercent(at: now) else { return (2, 0, 0, index) }
             return (1, p, s.tightestResetsAt(at: now)?.timeIntervalSince1970 ?? .infinity, index)
         }
