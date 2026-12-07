@@ -593,13 +593,16 @@ private func fixtureData() -> (accounts: [Account], results: [UUID: ProbeResult]
         let dir = projects.appendingPathComponent(BurnMeter.projectFolder("/w"))
         try FileManager.default.createDirectory(at: dir.appendingPathComponent("s1/subagents"), withIntermediateDirectories: true)
         let main = dir.appendingPathComponent("s1.jsonl")
-        let lines = [line("old", "claude-opus-5-5", minutesAgo: 400, output: 1_000_000),
+        let owner = #"{"type":"session-owner","accountUuid":"u1","organizationUuid":"ORG-1","sessionId":"s1"}"#
+        let lines = [owner, line("old", "claude-opus-5-5", minutesAgo: 400, output: 1_000_000),
                      line("m1", "claude-opus-5-5", minutesAgo: 120, output: 500_000),
                      line("m1", "claude-opus-5-5", minutesAgo: 120, output: 500_000),
                      line("m2", "<synthetic>", minutesAgo: 1, output: 0),
                      line("m3", "claude-fable-5-2", minutesAgo: 10, output: 100_000)]
         try (lines.joined(separator: "\n") + "\n").write(to: main, atomically: true, encoding: .utf8)
-        try (line("a1", "claude-opus-5-5", minutesAgo: 5, output: 1_000_000) + "\n")
+        // A subagent's owner record does not count.
+        try (owner.replacingOccurrences(of: "ORG-1", with: "ORG-3") + "\n"
+             + line("a1", "claude-opus-5-5", minutesAgo: 5, output: 1_000_000) + "\n")
             .write(to: dir.appendingPathComponent("s1/subagents/agent-1.jsonl"), atomically: true, encoding: .utf8)
 
         let meter = BurnMeter()
@@ -609,18 +612,27 @@ private func fixtureData() -> (accounts: [Account], results: [UUID: ProbeResult]
         #expect(abs((burn.rate[.opus] ?? 0) - max(agent * 2, (opus + agent) / 5)) < 1e-9)
         #expect(abs((burn.rate[.fable] ?? 0) - max(fable * 2, fable / 5)) < 1e-9)
         #expect(burn.family == .fable && burn.lastReply.map { abs($0.timeIntervalSince(now) + 600) < 1 } == true)
-        #expect(burn.subagentsActive)
+        #expect(burn.subagentsActive && burn.organization == "org-1")
 
         let handle = try FileHandle(forWritingTo: main)
         try handle.seekToEnd()
-        try handle.write(contentsOf: Data((line("m4", "claude-fable-5-2", minutesAgo: 0, output: 100_000) + "\n").utf8))
+        try handle.write(contentsOf: Data((line("m4", "claude-fable-5-2", minutesAgo: 0, output: 100_000) + "\n"
+                                           + owner.replacingOccurrences(of: "ORG-1", with: "ORG-2") + "\n").utf8))
         try handle.close()
         let second = try #require(await meter.update([("s1", "/w", projects.path)], now: now)["s1"])
-        #expect(abs((second.rate[.fable] ?? 0) - 2 * fable * 2) < 1e-9)
+        #expect(abs((second.rate[.fable] ?? 0) - 2 * fable * 2) < 1e-9 && second.organization == "org-2")
         #expect(await meter.update([], now: now).isEmpty)
         // A session that returns is read again from 5 hours back.
         let back = try #require(await meter.update([("s1", "/w", projects.path)], now: now)["s1"])
         #expect(back.family == .fable && abs((back.rate[.fable] ?? 0) - 2 * fable * 2) < 1e-9)
+        #expect(await meter.update([], now: now).isEmpty)
+        // A transcript unchanged for 5 hours is not read, but the search back finds its last owner record,
+        // also when the 1 MB chunk at the file's end starts inside that record (s2).
+        try (owner + "\n" + String(repeating: "x", count: (1 << 20) - owner.count / 2) + "\n")
+            .write(to: dir.appendingPathComponent("s2.jsonl"), atomically: true, encoding: .utf8)
+        let idle = await meter.update([("s1", "/w", projects.path), ("s2", "/w", projects.path)], now: now + 6 * 3600)
+        #expect(idle["s1"]?.rate.isEmpty == true && idle["s1"]?.organization == "org-2")
+        #expect(idle["s2"]?.organization == "org-1")
     }
 }
 
@@ -684,6 +696,34 @@ private func fixtureData() -> (accounts: [Account], results: [UUID: ProbeResult]
         // Its main thread waits on subagents: no hint to quit it.
         let waiting = Balancer.Live(sessionId: "idle", account: a, burn: idle.burn, busy: true)
         #expect(Balancer.advise(rooms: fresh, order: [a, b], live: [waiting], size: size, now: now).sessions["idle"]?.move == nil)
+        // b is of another organization: no hint.
+        let owned = Balancer.Live(sessionId: "idle", account: a, burn: idle.burn, organization: "work")
+        #expect(Balancer.advise(rooms: fresh, order: [a, b], live: [owned], size: size, now: now,
+                                organizations: [a: "work", b: "lab"]).sessions["idle"]?.move == nil)
+    }
+
+    @Test func aSessionMovesOnlyWithinItsOrganization() {
+        let a = UUID(), b = UUID(), c = UUID()
+        let full = Room(snap(session: 95, weekly: 50, weeklyHours: 100, fable: 50), size: size, now: now)
+        let roomy = Room(snap(session: 0, weekly: 10, weeklyHours: 20, fable: 0), size: size, now: now)
+        let rooms = [a: full, b: roomy, c: roomy]
+        let organizations = [a: "work", b: "lab", c: "work"]
+        let live = Balancer.Live(sessionId: "s", account: a, burn: Burn(rate: [.fable: 3], family: .fable, lastReply: now),
+                                 organization: "work")
+        let advice = Balancer.advise(rooms: rooms, order: [a, b, c], live: [live], size: size, now: now,
+                                     organizations: organizations)
+        // b and c have the same room and b comes first, but only c is of "work".
+        #expect(advice.sessions["s"]?.move?.target == c)
+        // It runs on a "lab" account but "work" owns it: "work" decides.
+        var moved = live
+        moved.account = b
+        let fromLab = Balancer.advise(rooms: [a: roomy, b: full, c: full], order: [a, b, c], live: [moved], size: size,
+                                      now: now, organizations: organizations)
+        #expect(fromLab.sessions["s"]?.move?.target == a)
+        // Without c, no other account is of "work": no hint, although b has room.
+        let alone = Balancer.advise(rooms: rooms, order: [a, b], live: [live], size: size, now: now,
+                                    organizations: organizations)
+        #expect(alone.sessions["s"]?.move == nil)
     }
 
     @Test func aLimitThatResetsFirstIsNoCap() {

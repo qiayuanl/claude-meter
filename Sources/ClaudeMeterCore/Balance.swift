@@ -83,6 +83,8 @@ public struct SessionAdvice: Sendable, Equatable {
 /// - Opus: d = max(0, E − F)/A − L_o, the room that Fable cannot use; when d ≤ 0, the score is
 ///   −1 + 0.01 × (E/A − L_f − L_o), so Opus goes to Fable room only when no other room is left.
 /// - Both lose up to 1 when the session window cannot hold the account's burn until it closes.
+/// A live session moves only to an account of its organization (`Live.organization`): Claude Code stops
+/// a session resumed on an account of another organization.
 /// Accounts need 2 pp of weekly room and 1 pp of session room, and for Fable 2 pp of Fable room.
 public enum Balancer {
     /// Burn of a session that has not started: pp/h, measured on sample transcripts.
@@ -95,13 +97,17 @@ public enum Balancer {
         /// The session or its subagents work now: it gets no "on resume" hint, because quitting it would
         /// stop that work.
         public var busy: Bool
-        public init(sessionId: String, account: UUID, burn: Burn, busy: Bool = false) {
+        /// The organization that owns the session, lowercased. Nil: moves go to any account.
+        public var organization: String?
+        public init(sessionId: String, account: UUID, burn: Burn, busy: Bool = false, organization: String? = nil) {
             (self.sessionId, self.account, self.burn, self.busy) = (sessionId, account, burn, busy)
+            self.organization = organization
         }
     }
 
+    /// `organizations`: the organization of each account, lowercased.
     public static func advise(rooms: [UUID: Room], order: [UUID], live: [Live], size: Double, now: Date,
-                              previous: Advice = Advice()) -> Advice {
+                              organizations: [UUID: String] = [:], previous: Advice = Advice()) -> Advice {
         var load: [UUID: [ModelFamily: Double]] = [:]
         var count: [UUID: Int] = [:]
         for s in live {
@@ -127,8 +133,10 @@ public enum Balancer {
                 return (d > 0 ? d : -1 + 0.01 * all) - penalty
             }
         }
-        func best(_ family: ModelFamily, burn: Double, excluding: UUID? = nil) -> (id: UUID, score: Double)? {
-            order.filter { $0 != excluding }.compactMap { id in score(id, family, burn: burn).map { (id, $0) } }
+        func best(_ family: ModelFamily, burn: Double, excluding: UUID? = nil,
+                  organization: String? = nil) -> (id: UUID, score: Double)? {
+            order.filter { $0 != excluding && (organization == nil || organizations[$0] == organization) }
+                .compactMap { id in score(id, family, burn: burn).map { (id, $0) } }
                 .max { a, b in
                     let ka = (a.1, rooms[a.0]?.resetsSoon == true ? 1 : 0, -(count[a.0] ?? 0))
                     let kb = (b.1, rooms[b.0]?.resetsSoon == true ? 1 : 0, -(count[b.0] ?? 0))
@@ -157,9 +165,10 @@ public enum Balancer {
 
             let burn = s.burn.total
             let idle = s.burn.lastReply.map { now.timeIntervalSince($0) } ?? .infinity
-            if let cap = a.cap, cap.seconds < 1800, let target = best(family, burn: burn, excluding: s.account) {
+            let target = best(family, burn: burn, excluding: s.account, organization: s.organization)
+            if let cap = a.cap, cap.seconds < 1800, let target {
                 a.move = (target.id, .soon)
-            } else if !s.busy, idle >= 3600, burn >= 0.25, let target = best(family, burn: burn, excluding: s.account) {
+            } else if !s.busy, idle >= 3600, burn >= 0.25, let target {
                 let here = score(s.account, family, burn: burn, without: s) ?? -.infinity
                 // Once given, a hint stays while it still gains half of its threshold.
                 let shown = previous.sessions[s.sessionId]?.move?.target == target.id

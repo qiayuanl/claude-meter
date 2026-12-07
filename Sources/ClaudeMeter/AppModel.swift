@@ -177,14 +177,18 @@ final class AppModel {
             guard let result = results[account.id], !result.signedOut, let s = result.fresh(at: now) else { continue }
             rooms[account.id] = Room(s, size: size, now: now)
         }
+        let organizations = state.accounts.reduce(into: [UUID: String]()) { map, account in
+            map[account.id] = account.identity?.orgId?.lowercased()
+        }
         let liveSessions = sessions.compactMap { s -> Balancer.Live? in
             guard let id = s.accountID, let sid = s.session.sessionId else { return nil }
             let burn = burns[sid] ?? Burn()
             return Balancer.Live(sessionId: sid, account: id, burn: burn,
-                                 busy: s.session.status == "busy" || burn.subagentsActive)
+                                 busy: s.session.status == "busy" || burn.subagentsActive,
+                                 organization: burn.organization ?? organizations[id])
         }
         let new = Balancer.advise(rooms: rooms, order: state.accounts.map(\.id), live: liveSessions, size: size,
-                                  now: now, previous: advice)
+                                  now: now, organizations: organizations, previous: advice)
         if new != advice { advice = new }
         writeNextAccounts(haveNumbers: !rooms.isEmpty)
     }

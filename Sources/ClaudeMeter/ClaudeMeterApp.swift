@@ -26,18 +26,22 @@ enum Entry {
         ClaudeMeterApp.main()
     }
 
-    /// `--sessions`: prints each live session's config folder, model family and burn (pp per hour).
-    /// Reads session files and transcripts only; runs no `claude`.
+    /// `--sessions`: prints each live session's config folder, model family, burn (pp per hour) and the
+    /// organization that owns it. Reads session files and transcripts only; runs no `claude`.
     static func printSessions() async {
         let state = AppState.load()
         let sessions = SessionDetector.scan(accounts: state.accounts, homeAccount: nil)
         let burns = await BurnMeter().update(burnInput(sessions), now: Date())
+        let orgNames = state.accounts.reduce(into: [String: String]()) { names, account in
+            if let id = account.identity?.orgId?.lowercased() { names[id] = account.identity?.orgName ?? id }
+        }
         for s in sessions {
             let burn = s.session.sessionId.flatMap { burns[$0] } ?? Burn()
             let rates = ModelFamily.allCases.compactMap { f in burn.rate[f].map { "\(f.title) " + String(format: "%.2f", $0) } }
             let idle = burn.lastReply.map { String(format: "idle %.0f min", Date().timeIntervalSince($0) / 60) } ?? "no reply in 5 h"
+            let owner = burn.organization.map { "owned by " + (orgNames[$0] ?? "another organization") } ?? ""
             print([String(s.session.pid), (s.folder as NSString).lastPathComponent, s.session.name ?? s.session.cwd ?? "",
-                   rates.isEmpty ? "0" : rates.joined(separator: ", "), idle, burn.subagentsActive ? "subagents" : ""]
+                   rates.isEmpty ? "0" : rates.joined(separator: ", "), idle, burn.subagentsActive ? "subagents" : "", owner]
                 .filter { !$0.isEmpty }.joined(separator: " | "))
         }
     }

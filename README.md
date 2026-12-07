@@ -112,11 +112,12 @@ ClaudeMeter places sessions so that every account's room is used before its week
 room goes to Fable sessions, and no 5-hour window caps. It never moves a session itself.
 
 - **Burn.** Every 60 s it reads the lines appended to each live session's transcript and to its
-  subagents' transcripts, decoding only the type, time, message id, model and token counts. A
-  reply costs a factor × its price at API list prices: 0.0717 pp per dollar for Opus and 0.176
-  for Fable, fitted on 7 days of transcripts against weekly usage (R² 0.92; over 20 to 60 minutes
-  the error is about 10 to 30 %). A session's burn is the higher of its last 30 minutes and its last
-  5 hours, in pp per hour (`%/h`: percent of one account's week per hour).
+  subagents' transcripts, decoding only the type, time, message id, model and token counts, and
+  the organization of `session-owner` records. A reply costs a factor × its price at API list
+  prices: 0.0717 pp per dollar for Opus and 0.176 for Fable, fitted on 7 days of transcripts
+  against weekly usage (R² 0.92; over 20 to 60 minutes the error is about 10 to 30 %). A session's
+  burn is the higher of its last 30 minutes and its last 5 hours, in pp per hour (`%/h`: percent of
+  one account's week per hour).
 - **Room.** Per account: weekly room; Fable room, from the Fable limit and its share of the week
   (`weekly_scoped_shares` in Claude Code's usage cache); session room; and the room the 5-hour
   windows let you use before the weekly reset.
@@ -130,6 +131,10 @@ room goes to Fable sessions, and no 5-hour window caps. It never moves a session
   idle for an hour, so its prompt cache is cold, and another account gains at least 0.3 pp/h
   (`On resume, use …`). Its button copies `cd <working directory> && cl <account> --resume <id>`;
   quit the session first. Moving a warm session re-reads its whole context on the new account.
+  Hints name only accounts of the organization that owns the session (the last `session-owner`
+  record in its transcript, else the organization of its account): Claude Code stops a session
+  resumed on an account of another organization and offers only to exit, change the login, or copy
+  it to a new session.
 
 ### Shared sessions, conversations and settings
 
@@ -141,7 +146,7 @@ every account folder to `~/.claude`, in this order:
 |---|---|
 | `settings.json`, `plugins` | model, effort, permissions, status line, plugins, and `cleanupPeriodDays` |
 | `sessions` | sessions of all accounts find and message each other |
-| `projects` | conversations and auto-memory: `cl <account> --resume <id>` works for any conversation |
+| `projects` | conversations and auto-memory: `cl <account> --resume <id>` finds any conversation |
 | `CLAUDE.md`, `skills` | the same instructions and skills; `skills/synced` keeps one folder per organization and user |
 
 `.claude.json` (sign-in, user MCP servers), `history.jsonl` (prompt history) and the rest stay per

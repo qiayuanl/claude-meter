@@ -19,10 +19,14 @@ public struct Burn: Sendable, Equatable {
     public var lastReply: Date?
     /// A subagent file changed in the last 5 min: a workflow or subagent runs.
     public var subagentsActive = false
+    /// The organization that owns the session, lowercased: the last `session-owner` record of Claude Code
+    /// in the main transcript. Nil when none is within 64 MB of the transcript's end.
+    public var organization: String?
 
     public init(rate: [ModelFamily: Double] = [:], family: ModelFamily? = nil, lastReply: Date? = nil,
-                subagentsActive: Bool = false) {
+                subagentsActive: Bool = false, organization: String? = nil) {
         (self.rate, self.family, self.lastReply, self.subagentsActive) = (rate, family, lastReply, subagentsActive)
+        self.organization = organization
     }
 
     public var total: Double { rate.values.reduce(0, +) }
@@ -68,8 +72,10 @@ enum BurnPrice {
 }
 
 /// Measures each live session's burn from its transcript files. Each update reads only the bytes appended
-/// since the last one; a file read for the first time is read back from its end to 5 hours ago. Of each
-/// line it decodes only the type, timestamp, message id, model and token counts, never the content.
+/// since the last one; a file read for the first time is read back from its end to 5 hours ago, and a main
+/// transcript also back to its last `session-owner` record. Of each line it decodes only the type,
+/// timestamp, message id, model and token counts, and of a `session-owner` record the organization, never
+/// the content.
 public actor BurnMeter {
     static let window: TimeInterval = 5 * 3600
     static let bucket: TimeInterval = 600
@@ -80,6 +86,7 @@ public actor BurnMeter {
         var seen: [String: Date] = [:]
         var family: ModelFamily?
         var lastReply: Date?
+        var organization: String?
         /// The transcript files read for this session.
         var files: Set<String> = []
     }
@@ -101,7 +108,7 @@ public actor BurnMeter {
             let dir = s.projects + "/" + Self.projectFolder(s.cwd)
             let main = dir + "/" + s.sessionId + ".jsonl"
             let subagents = Self.jsonlFiles(under: dir + "/" + s.sessionId + "/subagents")
-            var state = sessions[s.sessionId] ?? SessionState()
+            var state = sessions[s.sessionId] ?? SessionState(organization: Self.lastOwner(in: main))
             read(main, into: &state, main: true, now: now)
             state.files.insert(main)
             var active = false
@@ -115,7 +122,8 @@ public actor BurnMeter {
             state.seen = state.seen.filter { now.timeIntervalSince($0.value) < Self.window + 3600 }
             sessions[s.sessionId] = state
             result[s.sessionId] = Burn(rate: Self.rate(state.buckets, now: now), family: state.family,
-                                       lastReply: state.lastReply, subagentsActive: active)
+                                       lastReply: state.lastReply, subagentsActive: active,
+                                       organization: state.organization)
         }
         // A session that leaves is read again from 5 hours back if it returns.
         let ids = Set(live.map(\.sessionId))
@@ -193,6 +201,35 @@ public actor BurnMeter {
         return offset
     }
 
+    /// The organization of the last `session-owner` record in `path`, searched back from the end in 1 MB
+    /// steps (at most 64 MB).
+    static func lastOwner(in path: String) -> String? {
+        guard let handle = FileHandle(forReadingAtPath: path), let size = try? handle.seekToEnd() else { return nil }
+        defer { try? handle.close() }
+        let step: UInt64 = 1 << 20
+        var end = size
+        while end > 0, size - end < 64 * step {
+            // Chunks overlap by 4 KB, so a record cut at a chunk start is whole in the next chunk back.
+            let start = end > step ? end - step : 0
+            try? handle.seek(toOffset: start)
+            guard let data = try? handle.read(upToCount: Int(min(end + 4096, size) - start)) else { break }
+            let lines = data.split(separator: UInt8(ascii: "\n")).dropFirst(start == 0 ? 0 : 1)
+            if let owner = lines.reversed().lazy.compactMap(organization).first { return owner }
+            end = start
+        }
+        return nil
+    }
+
+    private static let ownerKey = Data(#""session-owner""#.utf8)
+
+    /// The organization of a `session-owner` record, lowercased.
+    static func organization(_ raw: Data.SubSequence) -> String? {
+        struct Owner: Decodable { var type: String?, organizationUuid: String? }
+        guard raw.range(of: ownerKey) != nil, let owner = try? JSONDecoder().decode(Owner.self, from: Data(raw)),
+              owner.type == "session-owner" else { return nil }
+        return owner.organizationUuid?.lowercased()
+    }
+
     private struct Line: Decodable {
         struct Message: Decodable { var id: String?, model: String?, usage: BurnPrice.Usage? }
         var type: String?, timestamp: String?, message: Message?
@@ -208,6 +245,10 @@ public actor BurnMeter {
     private static let usageKey = Data(#""usage""#.utf8), assistantKey = Data(#""assistant""#.utf8)
 
     private static func add(_ raw: Data.SubSequence, to state: inout SessionState, main: Bool, now: Date) {
+        if main, let owner = organization(raw) {
+            state.organization = owner
+            return
+        }
         guard raw.range(of: usageKey) != nil, raw.range(of: assistantKey) != nil,
               let stamp = timestamp(raw), now.timeIntervalSince(stamp) < window else { return }
         let decoder = JSONDecoder()
