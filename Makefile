@@ -8,10 +8,7 @@ TEST_FLAGS := $(if $(filter $(CLT),$(shell xcode-select -p)),\
 	-Xswiftc -Xfrontend -Xswiftc -disable-cross-import-overlays \
 	-Xlinker -rpath -Xlinker $(CLT_FRAMEWORKS))
 
-.PHONY: build test app install previews
-
-build:
-	swift build
+.PHONY: test app install previews
 
 test:
 	swift test $(TEST_FLAGS)
@@ -22,8 +19,6 @@ app:
 install:
 	scripts/build-app.sh --install
 
-# README images of fictional accounts: docs/popover-light.png, docs/popover-dark.png, docs/menubar.png.
+# README images of fictional accounts: docs/popover-light.png and docs/popover-dark.png.
 previews:
-	swift build
-	mkdir -p docs
-	"$$(swift build --show-bin-path)/ClaudeMeter" --render-previews docs
+	PREVIEW_DIR="$(CURDIR)/docs" swift test $(TEST_FLAGS) --filter rendersThePopover

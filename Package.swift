@@ -5,8 +5,7 @@ let package = Package(
     name: "ClaudeMeter",
     platforms: [.macOS(.v14)],
     targets: [
-        .target(name: "ClaudeMeterCore"),
-        .executableTarget(name: "ClaudeMeter", dependencies: ["ClaudeMeterCore"]),
-        .testTarget(name: "ClaudeMeterCoreTests", dependencies: ["ClaudeMeterCore"]),
+        .executableTarget(name: "ClaudeMeter"),
+        .testTarget(name: "ClaudeMeterTests", dependencies: ["ClaudeMeter"]),
     ]
 )
