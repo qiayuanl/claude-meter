@@ -1,7 +1,7 @@
 import ServiceManagement
 import SwiftUI
 
-/// All accounts as one pool, then one section per account: its live sessions, limits and unused resets.
+/// All accounts as one pool, their cost, then one section per account.
 struct PopoverView: View {
     let model: AppModel
     /// Lays out every account without a scroll view, for images.
@@ -32,13 +32,15 @@ struct PopoverView: View {
                     .padding(.horizontal, 14).padding(.vertical, 8)
                 Divider()
             }
+            CostBlock(costs: model.costs, now: model.now).padding(.horizontal, 14).padding(.vertical, 8)
+            Divider()
             if forImage {
                 list
             } else {
                 ScrollView {
                     list.onGeometryChange(for: Double.self) { $0.size.height } action: { listHeight = $0 }
                 }
-                .frame(height: min(listHeight, 560))
+                .frame(height: min(listHeight, 480))
             }
             Divider()
             HStack {
@@ -103,6 +105,61 @@ struct PoolHeader: View {
     }
 }
 
+/// What all replies on this Mac would cost at Anthropic's list prices. A click shows earlier weeks and months.
+struct CostBlock: View {
+    let costs: CostLedger?
+    let now: Date
+    @State private var isOpen = false
+
+    var body: some View {
+        let unpriced = costs?.unpriced.sorted().joined(separator: ", ") ?? ""
+        Button { isOpen.toggle() } label: {
+            VStack(alignment: .leading, spacing: 5) {
+                HStack {
+                    Text("Cost at API prices").font(.headline)
+                    Spacer()
+                    if costs == nil {
+                        Text("Counting…").foregroundStyle(.secondary)
+                    } else {
+                        Image(systemName: isOpen ? "chevron.up" : "chevron.down").font(.caption)
+                            .foregroundStyle(.secondary).accessibilityHidden(true)
+                    }
+                }
+                if let costs {
+                    HStack(alignment: .top, spacing: 24) {
+                        column(costs, .weekOfYear, ["This week", "Last week"], .dateTime.month(.abbreviated).day())
+                        column(costs, .month, ["This month", "Last month"], .dateTime.month(.wide))
+                    }
+                    .font(.callout)
+                }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain).accessibilityHint(isOpen ? "Shows less" : "Shows earlier weeks and months")
+        .help("What all replies on this Mac would cost at Anthropic's API list prices. This is no bill. Weeks start on "
+              + "Monday. Conversations deleted before the first count are missing."
+              + (unpriced.isEmpty ? "" : "\nNo known price, so not counted: " + unpriced))
+    }
+
+    /// The current week or month, then earlier ones that cost something. `recent` names the first two.
+    private func column(_ costs: CostLedger, _ unit: Calendar.Component, _ recent: [String],
+                        _ name: Date.FormatStyle) -> some View {
+        let calendar = Calendar(identifier: .iso8601)
+        return VStack(spacing: 3) {
+            ForEach(0..<(isOpen ? 8 : 2), id: \.self) { ago in
+                let date = calendar.date(byAdding: unit, value: -ago, to: now)!, usd = costs.usd(unit, of: date)
+                if ago == 0 || usd > 0 {
+                    HStack {
+                        Text(ago < 2 ? recent[ago] : calendar.dateInterval(of: unit, for: date)!.start.formatted(name))
+                        Spacer()
+                        Text(dollars(usd)).monospacedDigit()
+                    }
+                }
+            }
+        }
+    }
+}
+
 struct Bar: View {
     let share: Double
     let color: Color
@@ -126,6 +183,9 @@ struct AccountSection: View {
 
     var body: some View {
         let standing = model.standings.first { $0.id == account.id }
+        let usd = [Calendar.Component.weekOfYear, .month].map {
+            model.costs?.usd($0, of: model.now, account: account.folder) ?? 0
+        }
         VStack(alignment: .leading, spacing: 6) {
             header
             SessionLines(model: model, sessions: model.sessions(of: account))
@@ -144,6 +204,10 @@ struct AccountSection: View {
                 }
             }
             problem(standing).font(.caption).foregroundStyle(.secondary)
+            if usd[0] + usd[1] > 0 {
+                Text("API price: \(dollars(usd[0])) this week · \(dollars(usd[1])) this month")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
         }
         .contentShape(Rectangle()).contextMenu { AccountActions(model: model, account: account) }
     }
@@ -301,6 +365,9 @@ func warningColor(_ percent: Double) -> Color? { percent >= 95 ? .red : percent 
 
 /// Rounded up like Claude Code's own numbers; 100 % only when the limit is full.
 func percentText(_ percent: Double) -> String { "\(percent >= 100 ? 100 : min(99, Int(percent.rounded(.up))))%" }
+
+/// "$1,234".
+func dollars(_ usd: Double) -> String { "$" + usd.formatted(.number.precision(.fractionLength(0))) }
 
 /// "25 min", "3 h 46 min" or "2 days 5 h".
 func duration(_ seconds: Double) -> String {

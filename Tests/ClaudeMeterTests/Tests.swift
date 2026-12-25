@@ -402,6 +402,88 @@ private func write(_ text: String, _ path: String) throws {
     }
 }
 
+@Suite struct Costs {
+    /// A transcript line of a reply with 1M tokens of every kind but output.
+    private func reply(_ id: String, output: Int, at time: Date = Date(), model: String = "claude-opus-5-6",
+                       speed: String = "standard") -> String {
+        let time = time.formatted(Date.ISO8601FormatStyle(includingFractionalSeconds: true))
+        return #"{"message":{"model":"\#(model)","id":"\#(id)","usage":{"input_tokens":1000000,"cache_creation":{"#
+            + #""ephemeral_5m_input_tokens":1000000,"ephemeral_1h_input_tokens":1000000},"cache_read_input_tokens":"#
+            + #"1000000,"output_tokens":\#(output),"speed":"\#(speed)"}},"type":"assistant","timestamp":"\#(time)","#
+            + #""sessionId":"s"}"# + "\n"
+    }
+
+    /// Input and output tokens by account.
+    private func tokens(_ ledger: CostLedger) -> [String: [Double]] {
+        ledger.days.values.joined().reduce(into: [:]) { sum, account in
+            for t in account.value.values { sum[account.key] = zip(sum[account.key] ?? [0, 0], [t[0], t[4]]).map(+) }
+        }
+    }
+
+    @Test func everyReplyCountsOnce() async throws {
+        try await withFolder { folder in
+            let file = folder + "/projects/p/s.jsonl", old = reply("msg_1", output: 5, at: Date() - 86400)
+            let last = reply("msg_2", output: 500)
+            let start = old + reply("msg_2", output: 10) + "{}\n" + reply("msg_2", output: 20)
+            try write(start + last.prefix(90), file)
+            try write(reply("msg_1", output: 0, at: Date() - 86400) + old, folder + "/projects/p/fork.jsonl")
+            var ledger = CostLedger()
+            ledger.scan([folder])
+            #expect(tokens(ledger) == ["": [2e6, 25]])
+            // The line is complete, a second fork copies the replies, and a subagent answers.
+            try write(start + last, file)
+            try write(old + last, folder + "/projects/p/fork2.jsonl")
+            try write(reply("msg_3", output: 7), folder + "/projects/p/s/subagents/a.jsonl")
+            ledger.scan([folder])
+            #expect(tokens(ledger) == ["": [3e6, 512]])
+            // Claude Code drops lines at the end and goes on behind the old offset.
+            try write(old + last + reply("msg_4", output: 8) + start, file)
+            ledger.scan([folder])
+            #expect(tokens(ledger) == ["": [4e6, 520]])
+            // Deleted transcripts stay counted.
+            try FileManager.default.removeItem(atPath: folder + "/projects/p")
+            ledger.scan([folder])
+            #expect(tokens(ledger) == ["": [4e6, 520]])
+        }
+    }
+
+    @Test func theLatestPromptNamesTheAccount() async throws {
+        try await withFolder { home in
+            let work = home + "/work", play = home + "/play"
+            try write(#"{"sessionId":"s","timestamp":1800000000000}"# + "\n", work + "/history.jsonl")
+            try write(#"{"sessionId":"s","timestamp":1800007200000}"# + "\n", play + "/history.jsonl")
+            try write(reply("msg_1", output: 1, at: now - 60) + reply("msg_2", output: 2, at: now + 60)
+                + reply("msg_3", output: 3, at: now + 7260), work + "/projects/p/s.jsonl")
+            try FileManager.default.createSymbolicLink(atPath: play + "/projects",
+                                                       withDestinationPath: work + "/projects")
+            var ledger = CostLedger()
+            ledger.scan([work, play])
+            #expect(tokens(ledger) == ["": [1e6, 1], "work": [1e6, 2], "play": [1e6, 3]])
+        }
+    }
+
+    @Test func weeksAndMonthsBeginAtLocalMidnight() async throws {
+        try await withFolder { folder in
+            func date(_ month: Int, _ day: Int) -> Date {
+                Calendar.current.date(from: DateComponents(year: 2026, month: month, day: day))!
+            }
+            // November 30 is a Monday.
+            let lines = reply("msg_1", output: 1_000_000, at: date(11, 30) - 1)
+                + reply("msg_2", output: 1_000_000, at: date(11, 30), speed: "fast")
+                + reply("msg_3", output: 1_000_000, at: date(12, 1))
+                + reply("msg_4", output: 1_000_000, at: date(12, 1), model: "claude-next")
+            try write(lines, folder + "/projects/p/s.jsonl")
+            var ledger = CostLedger()
+            ledger.scan([folder])
+            // 4 + 5 + 8 + 0.2 + 20 USD, and twice that in fast mode.
+            #expect(abs(ledger.usd(.weekOfYear, of: date(12, 6)) - 3 * 37.2) < 1e-6)
+            #expect(abs(ledger.usd(.month, of: date(12, 6)) - 37.2) < 1e-6)
+            #expect(abs(ledger.usd(.month, of: date(11, 6)) - 3 * 37.2) < 1e-6)
+            #expect(ledger.usd(.month, of: date(12, 6), account: "work") == 0 && ledger.unpriced == ["claude-next"])
+        }
+    }
+}
+
 @Suite struct Texts {
     @Test func timesAndPercents() {
         #expect([30, 1500, 7200, 13_560, 100_800, 172_800].map(duration)

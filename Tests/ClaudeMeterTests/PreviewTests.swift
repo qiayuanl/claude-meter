@@ -43,7 +43,17 @@ private let rows: [(String, Double, Double, Double, Double, Double, Double, Limi
     let facts = Dictionary(uniqueKeysWithValues: sessions.map {
         ($0.id, TranscriptFacts(organization: $0.id < "2" ? "acme robotics" : "example lab"))
     })
-    return AppModel(accounts: accounts, status: status, history: history, sessions: sessions, facts: facts, now: now)
+    var costs = CostLedger()
+    for ago in 0..<150 {
+        let day = (now - Double(ago) * 86400).formatted(.iso8601.year().month().day())
+        for (i, account) in accounts.enumerated() {
+            costs.days[day, default: [:]][account.folder] = ["claude-opus-5-6": [
+                0, 0, 0, 5e7 * Double(4 - i), 1e5 * Double((ago + i) * 7 % 31),
+            ]]
+        }
+    }
+    return AppModel(accounts: accounts, status: status, history: history, sessions: sessions, facts: facts,
+                    costs: costs, now: now)
 }
 
 /// Writes popover-light.png and popover-dark.png to PREVIEW_DIR (see `make previews`), else to a temporary folder.

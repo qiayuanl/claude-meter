@@ -37,6 +37,8 @@ final class AppModel {
     private(set) var hints: [String: Hint] = [:]
     /// Nil without numbers.
     private(set) var pool: Pool?
+    /// Nil until the first count since launch has finished.
+    private(set) var costs: CostLedger?
     private(set) var now = Date()
     /// The user asked for new numbers and the round still runs.
     private(set) var isRefreshing = false
@@ -61,17 +63,19 @@ final class AppModel {
                 try? await Task.sleep(for: .seconds(5))
             }
         }
+        Task { await countCosts() }
     }
 
     /// Fixed data, for tests and the README images.
     init(accounts: [Account], status: [UUID: Status], history: UsageHistory, sessions: [LiveSession],
-         facts: [String: TranscriptFacts], now: Date) {
+         facts: [String: TranscriptFacts], costs: CostLedger? = nil, now: Date) {
         isLive = false
         self.accounts = accounts
         self.status = status
         self.history = history
         self.sessions = sessions
         self.facts = facts
+        self.costs = costs
         self.now = now
         advise()
     }
@@ -172,6 +176,21 @@ final class AppModel {
         }
         self.status[account.id] = status
         JSONFile.save(history, to: Paths.historyFile)
+    }
+
+    /// Counts the new replies every 5 min, in the background. Without costs.json it reads every transcript, which takes
+    /// minutes.
+    private func countCosts() async {
+        while true {
+            let old = costs, folders = [Paths.shared] + accounts.map(\.configDir)
+            costs = await Task.detached {
+                var ledger = old ?? JSONFile.load(Paths.costsFile) ?? CostLedger()
+                ledger.scan(folders)
+                JSONFile.save(ledger, to: Paths.costsFile)
+                return ledger
+            }.value
+            try? await Task.sleep(for: .seconds(300))
+        }
     }
 
     // MARK: Running claude

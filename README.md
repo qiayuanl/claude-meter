@@ -10,6 +10,8 @@ runs on which account, and which account to use next. The same email in two orga
 
 - **All accounts** shows the weekly room left in all accounts. The tick marks the room that even use would leave. The
   line below tells whether the weekly limits last at the pace of the last 7 days.
+- **Cost at API prices** shows what all replies on this Mac would cost at Anthropic's API list prices, per week (from
+  Monday) and month. A click shows earlier ones. Each account shows its own cost of this week and month.
 - **Each account** shows its live sessions, the percent used and the time to the reset of the 5-hour (Session), weekly
   and, once used, Fable limits, and the limit resets that you have not used. Accounts in use come first, then those with
   the most room.
@@ -102,10 +104,13 @@ them.
   model and never uses a reset.
 - **Sessions:** `sessions/<pid>.json`, the `CLAUDE_CONFIG_DIR` of the process, and the organization and model in the
   transcript of a session that needs advice.
+- **Cost:** the token counts in the transcripts, read every 5 minutes, times the prices in `Cost.swift`. The first count
+  can take minutes, and conversations deleted before it are missing. A reply belongs to the account whose
+  `history.jsonl` has the last prompt of its session. Plain `claude` counts only in the total.
 
 `~/Library/Application Support/ClaudeMeter` holds `state.json` (accounts), `history.json` (use per hour and unused
-resets) and `next-account-opus` and `next-account-fable` (the advice for `cl`). A JSON file that cannot be read is
-renamed to `<name>.bad`.
+resets), `costs.json` (tokens per day, account and model) and `next-account-opus` and `next-account-fable` (the advice
+for `cl`). A JSON file that cannot be read is renamed to `<name>.bad`.
 
 ## Release
 

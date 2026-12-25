@@ -8,6 +8,7 @@ enum Paths {
     static let support = URL(filePath: home + "/Library/Application Support/ClaudeMeter")
     static let stateFile = support.appending(path: "state.json")
     static let historyFile = support.appending(path: "history.json")
+    static let costsFile = support.appending(path: "costs.json")
     /// Working directory of every `claude -p /usage` run.
     static let probe = support.appending(path: "probe")
 }
