@@ -1,7 +1,8 @@
 # cl [account] [claude arguments...]: Claude Code on the account folder ~/.claude-accounts/<account>.
 # Without an account name: the account ClaudeMeter advises, for Fable when --model or the "model" setting names
 # Fable, else for Opus. A first argument with a space is a prompt: cl "fix the tests".
-# claude [arguments...]: plain Claude Code. Both first check that the session keeps the shared conversations.
+# claude [arguments...]: plain Claude Code. Both first check that the session keeps the shared conversations, and start
+# wake.py, which continues sessions after a usage limit.
 #
 # Install: ln -s <repo>/scripts/cl.zsh ~/.oh-my-zsh/custom/claude-accounts.zsh, or source it from ~/.zshrc after
 # compinit.
@@ -40,8 +41,19 @@ claude_keeps_conversations() {
   done
 }
 
+# Starts wake.py from this Ghostty tab in place of a running one, which can belong to a Ghostty that has quit.
+claude_wakes_after_limits() {
+  local script=${${(%):-%x}:A:h}/wake.py
+  [[ $TERM_PROGRAM == ghostty && -t 1 && -x $script ]] || return 0
+  pkill -f "[Pp]ython[^ ]* $script\$"
+  # The second one waits, and takes over if the first one dies.
+  $script && $script
+}
+
 claude() {
-  claude_keeps_conversations ${CLAUDE_CONFIG_DIR:-$HOME/.claude} "$@" && command claude "$@"
+  claude_keeps_conversations ${CLAUDE_CONFIG_DIR:-$HOME/.claude} "$@" || return
+  claude_wakes_after_limits
+  command claude "$@"
 }
 
 cl() {
@@ -67,8 +79,10 @@ cl() {
     print -u2 "cl: ${name:+no account ${(qq)name}. }Name an account first: ${(j:, :)names}"
     return 1
   fi
+  claude_keeps_conversations $root/$name "$@" || return
+  claude_wakes_after_limits
   # Exactly this spelling: Claude Code keys the login on the string.
-  claude_keeps_conversations $root/$name "$@" && CLAUDE_CONFIG_DIR=$root/$name command claude "$@"
+  CLAUDE_CONFIG_DIR=$root/$name command claude "$@"
 }
 
 _cl() {

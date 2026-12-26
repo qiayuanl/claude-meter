@@ -68,6 +68,17 @@ cl "fix the tests"    # a first argument with a space is a prompt
 Without a name, `cl` needs the running app. It takes the advice for Fable when `--model` or the `model` setting names
 Fable, else the advice for Opus.
 
+### Sessions continue after a usage limit
+
+In a [Ghostty](https://ghostty.org) 1.4 tab, `cl` and `claude` also start `scripts/wake.py`, one background process for
+the sessions of all accounts. When a usage limit stops a session in a Ghostty tab, and it has not continued by itself 3
+minutes after the reset, the script types a prompt into its tab, and up to 5 more in the next 3 hours when no reply
+comes. It closes an open menu first, and never types into a permission prompt, a question or a shell. A session stays
+stopped when its limit has no reset time, as for some spend limits, or when the reset was more than 12 hours ago.
+
+The Mac must be awake. `wake.py` keeps it awake while a stopped session waits, but a closed lid still puts it to sleep.
+`~/Library/Logs/claude-wake.log` shows which sessions are stopped and what was typed.
+
 ## How the advice works
 
 The best account has the most weekly room per hour until its weekly reset, divided by its live sessions plus one.
